@@ -174,19 +174,27 @@ export async function handleCertificateTick(env: Env, scheduledTime: number): Pr
 	const inMaintenance = new Set(maintenance.map((r) => r.monitor_id).filter((id): id is string => id !== null));
 
 	// 1. Sync rows: create missing ones and reset any whose endpoint changed.
-	const rows: Array<CertRow & { endpoint: CertEndpoint; sniName: string }> = [];
+	// A reset is refused while another invocation holds a claim on the row (its probe is still in
+	// flight); such a row sits this tick out and is synced on a later one.
+	const candidates: Array<CertRow & { endpoint: CertEndpoint; sniName: string }> = [];
 	const sync: D1PreparedStatement[] = [];
+	const syncIndex = new Map<string, number>();
 	for (const m of monitors) {
 		const endpoint = certEndpoint(m.type, m.scrape_url);
 		if (!endpoint) continue;
 		const sniName = m.ssl_sni || endpoint.hostname;
 		if (m.hostname !== endpoint.hostname || m.port !== endpoint.port || m.sni !== sniName) {
+			syncIndex.set(m.monitor_id, sync.length);
 			sync.push(resetRow(env, m.monitor_id, endpoint, sniName, nowIso));
 			Object.assign(m, blankState(endpoint, sniName, nowIso));
 		}
-		rows.push({ ...m, endpoint, sniName });
+		candidates.push({ ...m, endpoint, sniName });
 	}
-	if (sync.length > 0) await env.DB.batch(sync);
+	const synced = sync.length > 0 ? await env.DB.batch(sync) : [];
+	const rows = candidates.filter((r) => {
+		const i = syncIndex.get(r.monitor_id);
+		return i === undefined || synced[i]?.meta.changes === 1;
+	});
 
 	const active = rows.filter((r) => !globalMaintenance && !inMaintenance.has(r.monitor_id));
 
@@ -201,8 +209,9 @@ export async function handleCertificateTick(env: Env, scheduledTime: number): Pr
 		const res = await env.DB.prepare(
 			`UPDATE certificate_state SET claim_id = ?, claimed_until = ?
 			 WHERE monitor_id = ? AND (next_check_at IS NULL OR next_check_at <= ?)
-			   AND (claimed_until IS NULL OR claimed_until <= ?)`,
-		).bind(claimId, claimedUntil, r.monitor_id, nowIso, nowIso).run();
+			   AND (claimed_until IS NULL OR claimed_until <= ?)
+			   AND hostname = ? AND port = ? AND sni = ?`,
+		).bind(claimId, claimedUntil, r.monitor_id, nowIso, nowIso, r.endpoint.hostname, r.endpoint.port, r.sniName).run();
 		if (res.meta.changes === 1) claimed.push(r);
 	}
 
@@ -298,7 +307,8 @@ function resetRow(env: Env, monitorId: string, endpoint: CertEndpoint, sni: stri
 		   pending_fingerprint = NULL, pending_not_after = NULL, pending_count = 0,
 		   certificate_status = 'UNKNOWN', probe_status = 'UNKNOWN', probe_error_kind = NULL, last_error = NULL,
 		   consecutive_errors = 0, last_success_at = NULL, last_attempt_at = NULL, next_check_at = NULL,
-		   monitoring_since = excluded.monitoring_since, claim_id = NULL, claimed_until = NULL`,
+		   monitoring_since = excluded.monitoring_since, claim_id = NULL, claimed_until = NULL
+		 WHERE certificate_state.claimed_until IS NULL OR certificate_state.claimed_until <= excluded.monitoring_since`,
 	).bind(monitorId, endpoint.hostname, endpoint.port, sni, nowIso);
 }
 
@@ -546,8 +556,14 @@ function staleCheck(env: Env, row: CertRow & { endpoint: CertEndpoint }, inciden
 	const since = ms(row.monitoring_since);
 	if (!isStale(now, row.last_success_at ? ms(row.last_success_at) : null, Number.isFinite(since) ? since : now, status, lifetime)) return null;
 
-	const guard = claimId ? claimGuard : `EXISTS (SELECT 1 FROM certificate_state WHERE monitor_id = ? AND (claimed_until IS NULL OR claimed_until <= ?))`;
-	const guardArgs = claimId ? [row.monitor_id, claimId] : [row.monitor_id, iso(now)];
+	// Without a claim, only act if the row is unclaimed AND still the one we judged stale: same
+	// endpoint and no success recorded since our snapshot (another invocation may have just probed it).
+	const snapshotCond = `(claimed_until IS NULL OR claimed_until <= ?) AND last_success_at IS ? AND hostname = ? AND port = ? AND sni = ?`;
+	const snapshotCondArgs = [iso(now), row.last_success_at, row.hostname, row.port, row.sni];
+	const snapshotGuard = `EXISTS (SELECT 1 FROM certificate_state WHERE monitor_id = ? AND ${snapshotCond})`;
+	const snapshotArgs = [row.monitor_id, ...snapshotCondArgs];
+	const guard = claimId ? claimGuard : snapshotGuard;
+	const guardArgs = claimId ? [row.monitor_id, claimId] : snapshotArgs;
 	const nowIso = iso(now);
 	const id = crypto.randomUUID();
 	const reason = row.probe_error_kind ? `${row.probe_error_kind}${row.last_error ? `: ${row.last_error}` : ''}` : 'no successful check yet';
@@ -567,10 +583,7 @@ function staleCheck(env: Env, row: CertRow & { endpoint: CertEndpoint }, inciden
 	];
 	if (!claimId) {
 		statements.push(
-			env.DB.prepare(`UPDATE certificate_state SET probe_status = 'STALE' WHERE monitor_id = ? AND (claimed_until IS NULL OR claimed_until <= ?)`).bind(
-				row.monitor_id,
-				nowIso,
-			),
+			env.DB.prepare(`UPDATE certificate_state SET probe_status = 'STALE' WHERE monitor_id = ? AND ${snapshotCond}`).bind(row.monitor_id, ...snapshotCondArgs),
 		);
 	}
 	return {
@@ -606,4 +619,3 @@ function groupBy<T>(items: T[], key: (t: T) => string): Map<string, T[]> {
 	}
 	return map;
 }
-

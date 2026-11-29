@@ -63,14 +63,16 @@ export function adaptiveThresholds(lifetimeMs: number): Thresholds {
 
 /**
  * Effective thresholds: an explicitly configured `ssl_expiry < N` rule of a severity is used
- * literally (N days); the other severity falls back to its adaptive default.
+ * literally (N days); the other severity falls back to its adaptive default, with warning clamped
+ * to be at least the critical threshold.
  */
 export function effectiveThresholds(lifetimeMs: number, explicit: { warningDays?: number; criticalDays?: number }): Thresholds {
 	const adaptive = adaptiveThresholds(lifetimeMs);
-	return {
-		warningMs: explicit.warningDays !== undefined ? explicit.warningDays * DAY : adaptive.warningMs,
-		criticalMs: explicit.criticalDays !== undefined ? explicit.criticalDays * DAY : adaptive.criticalMs,
-	};
+	const warningMs = explicit.warningDays !== undefined ? explicit.warningDays * DAY : adaptive.warningMs;
+	const criticalMs = explicit.criticalDays !== undefined ? explicit.criticalDays * DAY : adaptive.criticalMs;
+	// An explicit critical above the adaptive warning would leave no warning phase: warning starts no
+	// later than critical. (Both explicit with warning ≤ critical is rejected at import.)
+	return { warningMs: Math.max(warningMs, criticalMs), criticalMs };
 }
 
 /** Validity window sanity check: both dates parse and notAfter is after notBefore. */
@@ -120,7 +122,9 @@ export function nextCheckAfterSuccess(
 	if (status === 'NOT_YET_VALID') candidates.push(p.interval.notYetValid);
 	const interval = Math.min(...candidates);
 	const jittered = now + interval * (1 - p.jitterFraction * clamp01(random()));
-	const boundaries = [notBefore, notAfter - t.warningMs, notAfter - t.criticalMs, notAfter].filter((b) => b > now);
+	// Warning/critical use strict `remaining < threshold`, so the status changes 1 ms after
+	// notAfter − threshold; notBefore and expiry are inclusive.
+	const boundaries = [notBefore, notAfter - t.warningMs + 1, notAfter - t.criticalMs + 1, notAfter].filter((b) => b > now);
 	return Math.min(jittered, ...boundaries);
 }
 

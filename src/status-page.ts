@@ -272,13 +272,14 @@ export function buildStatusPage({
 		if (m.ssl_edge_managed === 1) return badge('edge-managed', '#64748b', 'Certificate managed by the proxy/CDN edge — not probed');
 		if (m.ssl_check !== 1) return '';
 		const checked = m.cert_last_success_at ? `Last successful check: ${timeAgo(m.cert_last_success_at)}` : 'No successful check yet';
-		if (!m.ssl_not_after || !m.cert_status || m.cert_status === 'UNKNOWN') return badge('cert unknown', '#64748b', checked);
-		const expires = `Expires: ${new Date(m.ssl_not_after).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
-		const title = [m.ssl_issuer ? `Issuer: ${m.ssl_issuer}` : '', expires, checked].filter(Boolean).join(' · ');
 		const mismatch = m.cert_hostname_matches === 0 ? ' ⚠ name mismatch' : '';
+		const expires = m.ssl_not_after ? `Expires: ${new Date(m.ssl_not_after).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+		const title = [m.ssl_issuer ? `Issuer: ${m.ssl_issuer}` : '', expires, checked].filter(Boolean).join(' · ');
 		if (m.cert_probe_status === 'STALE') return badge(`cert stale${mismatch}`, '#64748b', title);
+		if (!m.ssl_not_after || !m.cert_status || m.cert_status === 'UNKNOWN') return badge('cert unknown', '#64748b', checked);
 		const days = Math.floor((new Date(m.ssl_not_after).getTime() - Date.now()) / 86_400_000);
-		const color = m.cert_status === 'CRITICAL' || m.cert_status === 'EXPIRED' ? '#dc2626' : m.cert_status === 'WARNING' ? '#d97706' : '#16a34a';
+		const color =
+			m.cert_status === 'CRITICAL' || m.cert_status === 'EXPIRED' ? '#dc2626' : m.cert_status === 'WARNING' || m.cert_status === 'NOT_YET_VALID' ? '#d97706' : '#16a34a';
 		const label = m.cert_status === 'EXPIRED' ? 'cert expired' : m.cert_status === 'NOT_YET_VALID' ? 'cert not yet valid' : `cert ${days}d`;
 		return badge(`${label}${mismatch}`, color, title);
 	}

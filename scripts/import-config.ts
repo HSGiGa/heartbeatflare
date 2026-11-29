@@ -345,6 +345,15 @@ async function main() {
 			const cooldownSeconds = parseCooldown(alert.cooldown);
 			const escalationSeconds = parseEscalation(alert.escalation);
 
+			// Rule ids are positional: if this id used to hold a rule of another metric class (e.g. an
+			// ssl_expiry rule replaced by a latency one), close its open incidents first — otherwise they
+			// would silently change class and never be reconciled.
+			await d1Query(
+				`UPDATE incidents SET status = 'resolved', resolved_at = ?, reason = COALESCE(reason, '') || ' — alert rule redefined'
+         WHERE alert_rule_id = ? AND status = 'open'
+           AND EXISTS (SELECT 1 FROM alert_rules WHERE id = ? AND COALESCE(metric_name, '') <> ?)`,
+				[new Date().toISOString(), alertId, alertId, metricName ?? ''],
+			);
 			// Upsert: incidents.alert_rule_id references this row (no cascade), so a REPLACE
 			// delete would fail or orphan history. ON CONFLICT updates the rule in place.
 			await d1Query(

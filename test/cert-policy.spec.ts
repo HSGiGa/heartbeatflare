@@ -35,7 +35,8 @@ describe('adaptive thresholds', () => {
 
 	it('explicit rules are literal; the other severity stays adaptive', () => {
 		expect(effectiveThresholds(90 * DAY, { warningDays: 21 })).toEqual({ warningMs: 21 * DAY, criticalMs: DAY });
-		expect(effectiveThresholds(6 * DAY, { criticalDays: 2 })).toEqual({ warningMs: DAY, criticalMs: 2 * DAY });
+		// Explicit critical above the adaptive warning: warning is clamped up so a warning phase exists.
+		expect(effectiveThresholds(6 * DAY, { criticalDays: 2 })).toEqual({ warningMs: 2 * DAY, criticalMs: 2 * DAY });
 	});
 });
 
@@ -95,9 +96,18 @@ describe('next check after success', () => {
 	});
 
 	it('never schedules past the next status boundary', () => {
-		// Warning boundary 30 min away: the 6h interval is clamped to it.
+		// Warning boundary 30 min away: the 6h interval is clamped to the first instant past it…
 		const notAfter = NOW + 7 * DAY + 30 * MINUTE;
-		expect(nextCheckAfterSuccess(NOW, nb, notAfter, t90, 'VALID', noJitter)).toBe(notAfter - 7 * DAY);
+		const next = nextCheckAfterSuccess(NOW, nb, notAfter, t90, 'VALID', noJitter);
+		expect(next).toBe(notAfter - 7 * DAY + 1);
+		// …where the status has actually changed.
+		expect(certificateStatus(next, nb, notAfter, t90)).toBe('WARNING');
+		expect(certificateStatus(next - 1, nb, notAfter, t90)).toBe('VALID');
+	});
+
+	it('a check exactly on a boundary schedules past it, not hours later', () => {
+		const notAfter = NOW + 7 * DAY; // remaining == warning → still VALID now
+		expect(nextCheckAfterSuccess(NOW, nb, notAfter, t90, 'VALID', noJitter)).toBe(NOW + 1);
 	});
 
 	it('jitter only pulls the check earlier, by at most 10%', () => {

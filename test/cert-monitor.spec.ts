@@ -251,6 +251,41 @@ describe('certificate monitoring', () => {
 		expect(sent).toEqual([]);
 	});
 
+	it('stale check does not fire if another invocation recorded a success after our snapshot', async () => {
+		await seed('race', { type: 'tcp', target: `127.0.0.1:${ports.refused}` });
+		await handleCertificateTick(env, Date.now()); // row + first failure
+		// Stale by age, but not due: this tick only runs the (unclaimed) stale path.
+		await env.DB.prepare(`UPDATE certificate_state SET monitoring_since = ?, next_check_at = ? WHERE monitor_id = 'race'`)
+			.bind(new Date(Date.now() - 2 * DAY).toISOString(), new Date(Date.now() + HOUR).toISOString())
+			.run();
+		const original = env.DB.batch.bind(env.DB);
+		vi.spyOn(env.DB, 'batch').mockImplementation(async (stmts) => {
+			// A concurrent invocation's successful probe lands between our read and our write.
+			await env.DB.prepare(`UPDATE certificate_state SET last_success_at = ?, probe_status = 'OK' WHERE monitor_id = 'race'`).bind(new Date().toISOString()).run();
+			return original(stmts);
+		});
+		await handleCertificateTick(env, Date.now());
+		vi.mocked(env.DB.batch).mockRestore();
+		expect(await state('race')).toMatchObject({ probe_status: 'OK' });
+		expect(await incidents('race')).toEqual([]);
+		expect(sent).toEqual([]);
+	});
+
+	it('an endpoint change waits while another invocation holds the claim', async () => {
+		await seed('busy', { sni: 'expired.test' });
+		await handleCertificateTick(env, Date.now());
+		const before = await state('busy');
+		await env.DB.prepare(`UPDATE certificate_state SET claim_id = 'other', claimed_until = ? WHERE monitor_id = 'busy'`).bind(new Date(Date.now() + 60_000).toISOString()).run();
+		await env.DB.prepare(`UPDATE monitors SET scrape_url = ? WHERE id = 'busy'`).bind(`https://127.0.0.1:${ports.tls12}/`).run();
+		await handleCertificateTick(env, Date.now());
+		// Not reset, not probed: the in-flight probe's claim and row survive.
+		expect(await state('busy')).toMatchObject({ claim_id: 'other', port: ports.both, not_after: before!.not_after, last_attempt_at: before!.last_attempt_at });
+		// Claim expires → the next tick resets and probes the new endpoint.
+		await env.DB.prepare(`UPDATE certificate_state SET claimed_until = ? WHERE monitor_id = 'busy'`).bind(new Date(Date.now() - 1000).toISOString()).run();
+		await handleCertificateTick(env, Date.now());
+		expect(await state('busy')).toMatchObject({ port: ports.tls12, tls_version: '1.2', claim_id: null });
+	});
+
 	it('skips edge-managed monitors, SSL-off monitors, maintenance windows and CERT_PROBE_MODE=off', async () => {
 		await seed('edge', { edge: 1, sslCheck: 0 });
 		await seed('off', { sslCheck: 0 });
