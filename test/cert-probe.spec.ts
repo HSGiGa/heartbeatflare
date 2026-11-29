@@ -3,12 +3,12 @@
 // handshake or sending application data, and must free its Wasm-side state.
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { certificateMetadata, liveProbes, probeCertificate, type CertProbeResult } from '../src/cert-probe';
-import { certEndpoint } from '../src/cert-shadow';
+import { certEndpoint, shadowEndpoint } from '../src/cert-shadow';
 
 const ports = inject('tlsPorts');
 const HOST = '127.0.0.1';
 
-async function stats(path = '/'): Promise<{ secureConnections: number; appBytes: number }> {
+async function stats(path = '/'): Promise<{ secureConnections: number; appBytes: number; fragmentSetupFailures: number }> {
 	return (await fetch(`http://${HOST}:${ports.control}${path}`)).json();
 }
 
@@ -24,7 +24,7 @@ afterEach(async () => {
 	expect(liveProbes()).toBe(0);
 	// Give the servers a beat to register anything the probe might (wrongly) have sent.
 	await new Promise((r) => setTimeout(r, 50));
-	expect(await stats()).toEqual({ secureConnections: 0, appBytes: 0 });
+	expect(await stats()).toEqual({ secureConnections: 0, appBytes: 0, fragmentSetupFailures: 0 });
 });
 
 describe('certificate probe: protocol versions', () => {
@@ -96,6 +96,9 @@ describe('certificate probe: certificates', () => {
 			const r = await probeCertificate({ hostname: HOST, port: ports[port], sni: 'chain.test' });
 			expectOk(r);
 			expect(r.chainLength).toBe(2);
+			// The server caps records at 512 bytes (setter success is asserted in afterEach). The leaf
+			// alone exceeds that, so the Certificate message (leaf + CA) necessarily spans several records.
+			expect(r.der.length).toBeGreaterThan(512);
 		});
 	}
 });
@@ -147,5 +150,12 @@ describe('certEndpoint', () => {
 		expect(certEndpoint('tcp', 'example.com')).toBeNull();
 		expect(certEndpoint('http', 'not a url')).toBeNull();
 		expect(certEndpoint('tcp', null)).toBeNull();
+	});
+
+	it('shadow probing skips plaintext / STARTTLS tcp ports but keeps direct-TLS ones', () => {
+		expect(shadowEndpoint('tcp', 'smtp.gmail.com:587')).toBeNull();
+		expect(shadowEndpoint('tcp', 'mqtt.example.com:1883')).toBeNull();
+		expect(shadowEndpoint('tcp', 'mqtt.example.com:8883')).toEqual({ hostname: 'mqtt.example.com', port: 8883 });
+		expect(shadowEndpoint('http', 'https://example.com:80/')).toEqual({ hostname: 'example.com', port: 80 });
 	});
 });

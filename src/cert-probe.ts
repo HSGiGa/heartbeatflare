@@ -1,7 +1,9 @@
 // Native TLS certificate probe. Opens a raw TCP socket (cloudflare:sockets, secureTransport 'off')
 // and lets rustls — compiled to Wasm in crates/certificate-probe — run the client side of the
-// handshake until the server's leaf certificate arrives. The probe then stops: no client Finished,
-// no alert, no application data; the socket is closed straight away.
+// handshake until the server's leaf certificate arrives. Before that point the client sends only
+// what rustls needs to get the certificate: ClientHello (a second one after a HelloRetryRequest)
+// and, in TLS 1.3, the middlebox-compatibility ChangeCipherSpec. After capture it sends nothing —
+// no ClientKeyExchange, no Finished, no alert, no application data — and the socket is closed.
 //
 // The certificate is *observed*, not verified: no chain or signature check is done, so expired,
 // self-signed and mismatched certificates are reported as they are. This module never exposes a TLS
@@ -175,7 +177,14 @@ export async function probeCertificate(
 		let state = STATE_HANDSHAKING;
 		while (state === STATE_HANDSHAKING) {
 			const out = copyOut(w, h, w.cp_pull(h));
-			if (out.length > 0) await writer.write(out);
+			if (out.length > 0) {
+				// A stalled writable must not outlive the deadline either.
+				const writeP = writer.write(out).then(() => 'written' as const);
+				writeP.catch(() => {});
+				if ((await Promise.race([writeP, timeout])) === 'timeout') {
+					return { ok: false, kind: 'timeout', error: 'handshake write timed out', durationMs: elapsed(), coldStart };
+				}
+			}
 			const readP = reader.read();
 			readP.catch(() => {});
 			const next = await Promise.race([readP, timeout]);

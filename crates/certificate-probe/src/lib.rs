@@ -8,8 +8,10 @@
 //! is not used because ring 0.17 only supports it via wasm-bindgen.
 //!
 //! Lifecycle per probe: `cp_new` → loop { `cp_pull` → send; read → `cp_feed` } until the state is
-//! CAPTURED or FAILED → read results → `cp_drop`. After CAPTURED or FAILED the probe never emits
-//! more bytes (no alert, no Finished), so the host just closes the socket.
+//! CAPTURED or FAILED → read results → `cp_drop`. While handshaking it emits only pre-certificate
+//! records (ClientHello, a retried ClientHello after HelloRetryRequest, the TLS 1.3 compatibility
+//! ChangeCipherSpec). After CAPTURED or FAILED it never emits more bytes — not even the fatal alert
+//! rustls queues — so the host just closes the socket.
 
 mod verifier;
 

@@ -11,7 +11,8 @@ const dir = join(import.meta.dirname, 'fixtures', 'tls');
 const pem = (name: string) => readFileSync(join(dir, name), 'utf8');
 
 // Counts completed handshakes and application bytes across servers: the probe must produce neither.
-const stats = { secureConnections: 0, appBytes: 0 };
+// fragmentSetupFailures proves setMaxSendFragment really applied on the fragmenting servers.
+const stats = { secureConnections: 0, appBytes: 0, fragmentSetupFailures: 0 };
 
 type Versions = { minVersion?: 'TLSv1.2' | 'TLSv1.3'; maxVersion?: 'TLSv1.2' | 'TLSv1.3' };
 
@@ -38,7 +39,7 @@ function tlsServer(v: Versions, fragment?: number): Server {
 			SNICallback: (name, cb) => cb(null, ctxs[name] ?? ctxs['rsa.test']),
 		});
 		// Small records: the Certificate handshake message then spans many TLS records.
-		if (fragment) tls.setMaxSendFragment(fragment);
+		if (fragment && !tls.setMaxSendFragment(fragment)) stats.fragmentSetupFailures++;
 		tls.on('secure', () => stats.secureConnections++);
 		tls.on('data', (d: Buffer) => (stats.appBytes += d.length));
 		tls.on('error', () => {});
@@ -82,6 +83,7 @@ export default async function setup(project: TestProject) {
 		if (req.url === '/reset') {
 			stats.secureConnections = 0;
 			stats.appBytes = 0;
+			stats.fragmentSetupFailures = 0;
 		}
 		res.setHeader('content-type', 'application/json');
 		res.end(JSON.stringify(stats));

@@ -2,9 +2,13 @@
 //!
 //! This verifier never accepts a certificate. It records the leaf (and the chain length) the
 //! server presented, then fails verification with a sentinel error so rustls aborts the handshake
-//! before the client sends anything further (no ClientKeyExchange in TLS 1.2, no Finished in
-//! TLS 1.3). It is private to this crate and only ever attached to a probe connection, which never
-//! carries application data — it is an observation mechanism, not a trust decision.
+//! before any certificate-dependent client step (no ClientKeyExchange in TLS 1.2, no Finished in
+//! TLS 1.3). rustls queues a fatal alert for that error; the probe never flushes it (see
+//! Probe::pull). Pre-certificate records (ClientHello, a retried ClientHello after
+//! HelloRetryRequest, the TLS 1.3 compatibility ChangeCipherSpec) are sent normally.
+//!
+//! It is private to this crate and only ever attached to a probe connection, which never carries
+//! application data — it is an observation mechanism, not a trust decision.
 
 use std::sync::Mutex;
 
