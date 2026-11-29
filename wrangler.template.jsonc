@@ -32,7 +32,9 @@
 		"LOG_LEVEL": "info" // runtime log level: info (default) | debug; debug adds successful checks + probe timings
 	},
 	"triggers": {
-		"crons": ["* * * * *"]
+		// "* * * * *": availability tick. "*/5 * * * *": certificate-probe shadow check (separate
+		// invocation, so it never shares the availability tick's CPU budget).
+		"crons": ["* * * * *", "*/5 * * * *"]
 	},
 	"d1_databases": [
 		{

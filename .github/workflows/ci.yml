@@ -29,3 +29,19 @@ jobs:
 
       - name: Lint migrations
         run: npm run migration:lint
+
+  # certificate-probe: Rust unit tests, and proof that the committed src/wasm/certificate-probe.wasm
+  # is exactly what crates/certificate-probe builds to (reproducible, digest-pinned Docker build).
+  wasm:
+    name: wasm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Rust unit tests
+        working-directory: crates/certificate-probe
+        run: cargo test --locked
+
+      - name: Verify committed Wasm matches source
+        run: scripts/build-wasm.sh --check
