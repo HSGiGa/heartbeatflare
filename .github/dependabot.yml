@@ -10,6 +10,14 @@ updates:
       npm:
         patterns:
           - "*"
+    ignore:
+      # vitest majors must follow @cloudflare/vitest-pool-workers' peer range (vitest ^4.1 as of
+      # 0.23.0); a lone major bump makes `npm ci` fail with ERESOLVE (see #72). Upgrade both together
+      # by hand once the pool supports the new major.
+      - dependency-name: "vitest"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@vitest/*"
+        update-types: ["version-update:semver-major"]
 
   # GitHub Actions used in workflows — weekly, grouped.
   - package-ecosystem: github-actions
