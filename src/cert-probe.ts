@@ -15,7 +15,9 @@ import probeModule from './wasm/certificate-probe.wasm';
 const STATE_HANDSHAKING = 0;
 const STATE_CAPTURED = 1;
 
-export const CERT_PROBE_TIMEOUT_MS = 8_000;
+/** Budget to open the TCP connection, then separately to receive the certificate. */
+export const CERT_PROBE_CONNECT_TIMEOUT_MS = 5_000;
+export const CERT_PROBE_HANDSHAKE_TIMEOUT_MS = 5_000;
 
 interface ProbeExports {
 	memory: WebAssembly.Memory;
@@ -35,7 +37,7 @@ interface ProbeExports {
 	cp_live(): number;
 }
 
-export type CertProbeFailure = 'invalid_target' | 'connect' | 'timeout' | 'handshake' | 'closed' | 'internal';
+export type CertProbeFailure = 'invalid_target' | 'connect' | 'connect_timeout' | 'handshake_timeout' | 'handshake' | 'closed' | 'internal';
 
 export type CertProbeResult =
 	| { ok: true; der: Uint8Array; tlsVersion: '1.2' | '1.3'; chainLength: number; durationMs: number; coldStart: boolean }
@@ -123,7 +125,7 @@ export type Connector = (address: { hostname: string; port: number }, options: S
 /** Retrieves the leaf certificate presented by host:port. Never throws. */
 export async function probeCertificate(
 	target: CertProbeTarget,
-	opts: { timeoutMs?: number; connector?: Connector } = {},
+	opts: { connectTimeoutMs?: number; handshakeTimeoutMs?: number; connector?: Connector } = {},
 ): Promise<CertProbeResult> {
 	const started = Date.now();
 	const elapsed = () => Date.now() - started;
@@ -156,10 +158,11 @@ export async function probeCertificate(
 
 	const connector: Connector = opts.connector ?? connect;
 	let socket: Socket | undefined;
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timeout = new Promise<'timeout'>((resolve) => {
-		timer = setTimeout(() => resolve('timeout'), opts.timeoutMs ?? CERT_PROBE_TIMEOUT_MS);
-	});
+	const timers: ReturnType<typeof setTimeout>[] = [];
+	const deadline = (ms: number) =>
+		new Promise<'timeout'>((resolve) => {
+			timers.push(setTimeout(() => resolve('timeout'), ms));
+		});
 
 	try {
 		socket = connector({ hostname: target.hostname, port: target.port }, { secureTransport: 'off', allowHalfOpen: false });
@@ -167,8 +170,10 @@ export async function probeCertificate(
 		// Promises left pending when the timeout wins reject once the socket closes; mark them handled.
 		const openedP = socket.opened.then(() => 'open' as const);
 		openedP.catch(() => {});
-		const opened = await Promise.race([openedP, timeout]);
-		if (opened === 'timeout') return { ok: false, kind: 'timeout', error: 'connect timed out', durationMs: elapsed(), coldStart };
+		const opened = await Promise.race([openedP, deadline(opts.connectTimeoutMs ?? CERT_PROBE_CONNECT_TIMEOUT_MS)]);
+		if (opened === 'timeout') return { ok: false, kind: 'connect_timeout', error: 'connect timed out', durationMs: elapsed(), coldStart };
+		// The handshake gets its own budget, counted from the moment the connection is open.
+		const timeout = deadline(opts.handshakeTimeoutMs ?? CERT_PROBE_HANDSHAKE_TIMEOUT_MS);
 
 		const writer = socket.writable.getWriter();
 		const reader = socket.readable.getReader();
@@ -182,13 +187,13 @@ export async function probeCertificate(
 				const writeP = writer.write(out).then(() => 'written' as const);
 				writeP.catch(() => {});
 				if ((await Promise.race([writeP, timeout])) === 'timeout') {
-					return { ok: false, kind: 'timeout', error: 'handshake write timed out', durationMs: elapsed(), coldStart };
+					return { ok: false, kind: 'handshake_timeout', error: 'handshake write timed out', durationMs: elapsed(), coldStart };
 				}
 			}
 			const readP = reader.read();
 			readP.catch(() => {});
 			const next = await Promise.race([readP, timeout]);
-			if (next === 'timeout') return { ok: false, kind: 'timeout', error: 'handshake timed out', durationMs: elapsed(), coldStart };
+			if (next === 'timeout') return { ok: false, kind: 'handshake_timeout', error: 'handshake timed out', durationMs: elapsed(), coldStart };
 			if (next.done) {
 				state = w.cp_eof(h);
 				break;
@@ -217,7 +222,7 @@ export async function probeCertificate(
 		}
 		return { ok: false, kind: 'connect', error: errText(err), durationMs: elapsed(), coldStart };
 	} finally {
-		if (timer !== undefined) clearTimeout(timer);
+		for (const t of timers) clearTimeout(t);
 		if (instance === w) w.cp_drop(h);
 		// Closing with a read still pending (timeout path) makes workerd log an internal
 		// "Stream was cancelled" rejection that user code cannot observe; it is harmless.

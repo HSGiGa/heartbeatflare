@@ -29,11 +29,12 @@
 		"APP_VERSION": "", // generated: package.json version (shown in status page footer)
 		"SITE_TITLE": "", // generated: site.title from config.yaml (status page header + tab; empty = "HeartbeatFlare")
 		"PROBE_HEADERS": "{}", // generated: JSON map of monitor id → custom HTTP probe headers (${VAR} placeholders preserved)
-		"LOG_LEVEL": "info" // runtime log level: info (default) | debug; debug adds successful checks + probe timings
+		"LOG_LEVEL": "info", // runtime log level: info (default) | debug; debug adds successful checks + probe timings
+		"CERT_PROBE_MODE": "active" // certificate monitoring: active (default) | off — rollback switch; off freezes certificate state and SSL incidents
 	},
 	"triggers": {
-		// "* * * * *": availability tick. "*/5 * * * *": certificate-probe shadow check (separate
-		// invocation, so it never shares the availability tick's CPU budget).
+		// "* * * * *": availability tick. "*/5 * * * *": certificate monitoring (separate invocation,
+		// so it never shares the availability tick's CPU budget).
 		"crons": ["* * * * *", "*/5 * * * *"]
 	},
 	"d1_databases": [

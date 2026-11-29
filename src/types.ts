@@ -20,8 +20,18 @@ export type MonitorDbRow = {
 	consecutive_failures: number | null;
 	consecutive_successes: number | null;
 	active_incident_id: string | null;
+	// Certificate (native probe, certificate_state). ssl_not_after/ssl_issuer keep their legacy names
+	// for API compatibility but come from the confirmed certificate; NULL when SSL checks are off.
 	ssl_not_after: string | null;
 	ssl_issuer: string | null;
+	ssl_check?: number;
+	ssl_edge_managed?: number;
+	cert_status?: string | null;
+	cert_probe_status?: string | null;
+	cert_last_success_at?: string | null;
+	cert_last_attempt_at?: string | null;
+	cert_hostname_matches?: number | null;
+	cert_endpoint?: string | null;
 };
 
 export type AlertRuleDbRow = {
@@ -65,19 +75,40 @@ export type ProbeResult = {
 	latency_ms: number;
 	tcp_connect_ms?: number;
 	ssl_error?: boolean;
-	ssl_days_left?: number;
-	ssl_not_after?: string;
-	ssl_issuer?: string;
 	error?: string;
+};
+
+// Certificate events (cert-monitor.ts). Kept apart from availability DOWN/UP so an expiring certificate
+// never reads as an outage.
+export type SslEventType = 'ssl_expiring' | 'ssl_critical' | 'ssl_expired' | 'ssl_renewed' | 'ssl_probe_stale' | 'ssl_probe_recovered';
+export const SSL_EVENT_TYPES: readonly SslEventType[] = ['ssl_expiring', 'ssl_critical', 'ssl_expired', 'ssl_renewed', 'ssl_probe_stale', 'ssl_probe_recovered'];
+export type NotificationEventType = 'down' | 'recovered' | 'escalation' | SslEventType;
+
+export type SslEventDetails = {
+	/** host:port the certificate was read from. */
+	endpoint: string;
+	/** Certificate expiry (ISO 8601). */
+	notAfter?: string;
+	issuer?: string;
+	/** Remaining validity at the time of the event, in ms. */
+	remainingMs?: number;
+	/** Last successful observation (ISO 8601) — for stale events. */
+	lastSuccessAt?: string | null;
+	/** Probe failure kind / message — for stale events. */
+	reason?: string;
+	/** ssl_renewed: true when a different, later-expiring certificate was confirmed; false when the
+	 *  current certificate was merely confirmed as fine (e.g. clearing a legacy false alert). */
+	renewed?: boolean;
 };
 
 export type NotificationMessage = {
 	incidentId: string;
 	monitorId: string;
 	monitorName: string;
-	eventType: 'down' | 'recovered' | 'escalation';
+	eventType: NotificationEventType;
 	count: number;
 	error?: string;
+	details?: SslEventDetails;
 };
 
 export type NotificationChannelDbRow = {

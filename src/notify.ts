@@ -3,7 +3,7 @@
 // placeholders — the real secret (webhook URL etc.) is resolved from the Worker env at send
 // time, so credentials never land in config.yaml or D1.
 import { log } from './log';
-import type { NotificationChannelDbRow, NotificationMessage } from './types';
+import type { NotificationChannelDbRow, NotificationMessage, SslEventType } from './types';
 
 const EMAIL_DESTINATION_CACHE_MS = 5 * 60 * 1000;
 const EMAIL_DESTINATION_PAGE_SIZE = 50;
@@ -49,23 +49,87 @@ function toTelegramHtml(text: string): string {
 	return escapeAndBold(`${text.slice(0, lo)}...`);
 }
 
+const SSL_STATUS_LABEL: Record<SslEventType, string> = {
+	ssl_expiring: 'SSL WARNING',
+	ssl_critical: 'SSL CRITICAL',
+	ssl_expired: 'SSL EXPIRED',
+	ssl_renewed: 'SSL RENEWED',
+	ssl_probe_stale: 'SSL CHECK STALE',
+	ssl_probe_recovered: 'SSL CHECK RECOVERED',
+};
+
+function isSslEvent(eventType: NotificationMessage['eventType']): eventType is SslEventType {
+	return eventType in SSL_STATUS_LABEL;
+}
+
 function statusLabel(eventType: NotificationMessage['eventType']): string {
+	if (isSslEvent(eventType)) return SSL_STATUS_LABEL[eventType];
 	if (eventType === 'down') return 'DOWN';
 	if (eventType === 'escalation') return 'STILL DOWN';
 	return 'recovered';
 }
 
+/** "2027-01-31 12:00 UTC" */
+export function formatUtc(iso: string | undefined | null): string {
+	if (!iso) return 'unknown';
+	const ms = Date.parse(iso);
+	return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC` : 'unknown';
+}
+
+/** "6 d 14 h", "21 h 35 min", "12 min" */
+export function formatDuration(ms: number): string {
+	const minutes = Math.max(0, Math.floor(ms / 60_000));
+	const d = Math.floor(minutes / 1440);
+	const h = Math.floor((minutes % 1440) / 60);
+	const m = minutes % 60;
+	if (d > 0) return `${d} d ${h} h`;
+	if (h > 0) return `${h} h ${m} min`;
+	return `${m} min`;
+}
+
 function fillTemplate(template: string, event: NotificationMessage): string {
+	const d = event.details;
 	return template
 		.replace(/\{monitor\}/g, event.monitorName)
 		.replace(/\{count\}/g, String(event.count))
 		.replace(/\{error\}/g, event.error ?? '')
-		.replace(/\{status\}/g, statusLabel(event.eventType));
+		.replace(/\{status\}/g, statusLabel(event.eventType))
+		.replace(/\{endpoint\}/g, d?.endpoint ?? '')
+		.replace(/\{not_after\}/g, d?.notAfter ? formatUtc(d.notAfter) : '')
+		.replace(/\{issuer\}/g, d?.issuer ?? '')
+		.replace(/\{days_left\}/g, d?.remainingMs !== undefined ? String(Math.floor(d.remainingMs / 86_400_000)) : '')
+		.replace(/\{reason\}/g, d?.reason ?? '');
+}
+
+function renderSslMessage(event: NotificationMessage & { eventType: SslEventType }): string {
+	const d = event.details;
+	const head = `**${SSL_STATUS_LABEL[event.eventType]} — ${event.monitorName}**${d?.endpoint ? ` (${d.endpoint})` : ''}`;
+	const until = formatUtc(d?.notAfter);
+	const issuer = d?.issuer ? `, ${d.issuer}` : '';
+	switch (event.eventType) {
+		case 'ssl_expiring':
+			return `⚠️ ${head}: certificate expires in ${formatDuration(d?.remainingMs ?? 0)} (${until}${issuer})`;
+		case 'ssl_critical':
+			return `🔴 ${head}: certificate expires in ${formatDuration(d?.remainingMs ?? 0)} (${until}${issuer})`;
+		case 'ssl_expired':
+			return `🔴 ${head}: certificate expired on ${until}${issuer ? ` (${d!.issuer})` : ''}`;
+		case 'ssl_renewed':
+			return d?.renewed === false
+				? `✅ **SSL OK — ${event.monitorName}**${d.endpoint ? ` (${d.endpoint})` : ''}: confirmed by direct TLS check, valid until ${until}${issuer}`
+				: `✅ ${head}: new certificate valid until ${until}${issuer}`;
+		case 'ssl_probe_stale': {
+			const since = d?.lastSuccessAt ? `last successful check ${formatDuration(Date.now() - Date.parse(d.lastSuccessAt))} ago` : 'no successful check yet';
+			return `⚠️ ${head}: ${since}${d?.reason ? ` (${d.reason})` : ''}; current certificate validity is unknown`;
+		}
+		case 'ssl_probe_recovered':
+			return `✅ ${head}: certificate readable again, valid until ${until}${issuer}`;
+	}
 }
 
 export function renderMessage(event: NotificationMessage, templates?: Record<string, unknown>): string {
 	const custom = templates?.[event.eventType];
 	if (typeof custom === 'string' && custom.length > 0) return fillTemplate(custom, event);
+	if (isSslEvent(event.eventType)) return renderSslMessage(event as NotificationMessage & { eventType: SslEventType });
 
 	const { monitorName, count, error, eventType } = event;
 	if (eventType === 'down') {
@@ -78,13 +142,22 @@ export function renderMessage(event: NotificationMessage, templates?: Record<str
 }
 
 function emailSubject(event: NotificationMessage, prefix: string): string {
-	const base =
-		event.eventType === 'down'
+	const base = isSslEvent(event.eventType)
+		? `${event.monitorName} ${SSL_STATUS_LABEL[event.eventType]}`
+		: event.eventType === 'down'
 			? `${event.monitorName} is DOWN`
 			: event.eventType === 'escalation'
 				? `${event.monitorName} STILL DOWN`
 				: `${event.monitorName} recovered`;
 	return prefix ? `${prefix} ${base}` : `HeartBeat: ${base}`;
+}
+
+// Coarse status for webhook consumers: availability events keep 'error' / 'recovered'; certificate
+// warnings and stale checks are 'warning', critical/expired 'error', renewal/recovery 'recovered'.
+function webhookStatus(eventType: NotificationMessage['eventType']): 'error' | 'warning' | 'recovered' {
+	if (eventType === 'recovered' || eventType === 'ssl_renewed' || eventType === 'ssl_probe_recovered') return 'recovered';
+	if (eventType === 'ssl_expiring' || eventType === 'ssl_probe_stale') return 'warning';
+	return 'error';
 }
 
 function emailRecipients(value: unknown): string[] {
@@ -172,10 +245,11 @@ export async function sendToChannel(
 			const body = JSON.stringify({
 				monitor: { id: event.monitorId, name: event.monitorName },
 				incidentId: event.incidentId,
-				status: event.eventType === 'recovered' ? 'recovered' : 'error',
+				status: webhookStatus(event.eventType),
 				eventType: event.eventType,
 				count: event.count,
 				...(event.error ? { errorMessage: event.error } : {}),
+				...(event.details ? { certificate: event.details } : {}),
 				message: text,
 				cronTimestamp: Date.parse(now),
 				timestamp: now,

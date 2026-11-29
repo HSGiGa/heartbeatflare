@@ -7,6 +7,7 @@ import { heartbeatSecretName, slug } from './lib/naming';
 import { MAX_CHECKS_PER_RUN, probeDemandPerMinute } from '../src/limits';
 import { collectVpcBindingNames, validateMonitorVpc, validateVpcConfig } from './lib/vpc';
 import { validatePlacementConfig } from './lib/placement';
+import { resolveSslSettings, validateSslRules, type SslSetting } from './lib/ssl-config';
 
 const API_BASE = 'https://api.cloudflare.com/client/v4';
 
@@ -30,7 +31,10 @@ interface MonitorConfig {
 	type: 'http' | 'tcp' | 'dns' | 'heartbeat';
 	mode: 'external' | 'internal';
 	visibility?: 'public' | 'private';
-	ssl?: boolean;
+	// http(s): defaults on for https targets. tcp: defaults OFF; true = the port speaks TLS directly.
+	// "edge" = certificate managed by a proxy/CDN edge (not probed). See scripts/lib/ssl-config.ts.
+	ssl?: SslSetting;
+	ssl_sni?: string;
 	enabled?: boolean;
 	target?: string; // required for all types except heartbeat (push)
 	interval?: string;
@@ -52,6 +56,12 @@ interface NotificationTemplatesConfig {
 	down?: string;
 	recovered?: string;
 	escalation?: string;
+	ssl_expiring?: string;
+	ssl_critical?: string;
+	ssl_expired?: string;
+	ssl_renewed?: string;
+	ssl_probe_stale?: string;
+	ssl_probe_recovered?: string;
 }
 
 interface SlackChannelConfig {
@@ -265,9 +275,11 @@ async function main() {
 		// Heartbeat is push-based: no probe target, no SSL probe. Its token lives in a Worker Secret;
 		// D1 stores only the reference `secret:<NAME>`, with NAME derived from the monitor id.
 		const scrapeUrl = isHeartbeat ? null : normalizeTarget(monitor);
-		// SSL expiry uses public external APIs that can't inspect private targets, so it's skipped for
-		// internal monitors (and never applies to heartbeat).
-		const sslCheck = isHeartbeat || isInternal ? 0 : (monitor.ssl ?? true) ? 1 : 0;
+		// Certificate checks (1.4.0): https on by default, tcp only with ssl: true, `ssl: edge` = not probed.
+		// Internal and heartbeat monitors never (Worker sockets use public networking).
+		const ssl = resolveSslSettings({ ...monitor, target: scrapeUrl ?? undefined });
+		const sslCheck = ssl.sslCheck;
+		if (ssl.notice) console.log(`  note: ${ssl.notice}`);
 		const vpcBinding = isInternal ? monitor.vpc_binding! : null;
 		const heartbeatToken = isHeartbeat ? `secret:${heartbeatSecretName(id)}` : null;
 		// HTTP-only probe assertions; reject on other types so a silently-ignored setting can't hide.
@@ -283,8 +295,8 @@ async function main() {
 		// through ON DELETE CASCADE and wipe monitor_state, incidents, executions and metric_series
 		// on every import. ON CONFLICT updates in place and preserves runtime data + created_at.
 		await d1Query(
-			`INSERT INTO monitors (id, name, type, mode, visibility, scrape_url, expected_status, body_match, interval_seconds, ssl_check, vpc_binding, heartbeat_token, paused, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'), datetime('now'))
+			`INSERT INTO monitors (id, name, type, mode, visibility, scrape_url, expected_status, body_match, interval_seconds, ssl_check, ssl_sni, ssl_edge_managed, vpc_binding, heartbeat_token, paused, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'), datetime('now'))
        ON CONFLICT(id) DO UPDATE SET
          name = excluded.name,
          type = excluded.type,
@@ -295,6 +307,8 @@ async function main() {
          body_match = excluded.body_match,
          interval_seconds = excluded.interval_seconds,
          ssl_check = excluded.ssl_check,
+         ssl_sni = excluded.ssl_sni,
+         ssl_edge_managed = excluded.ssl_edge_managed,
          vpc_binding = excluded.vpc_binding,
          heartbeat_token = excluded.heartbeat_token,
          paused = excluded.paused,
@@ -311,6 +325,8 @@ async function main() {
 				bodyMatch,
 				intervalSeconds,
 				sslCheck,
+				ssl.sni,
+				ssl.edgeManaged,
 				vpcBinding,
 				heartbeatToken,
 				monitor.enabled === false ? 1 : 0,
@@ -318,6 +334,10 @@ async function main() {
 		);
 
 		const alerts = monitor.alerts ?? [];
+		const explicitSsl = validateSslRules(
+			monitor.name,
+			alerts.map((a) => ({ a, p: parseCondition(a.condition) })).filter(({ p }) => p.metricName === 'ssl_expiry').map(({ a, p }) => ({ severity: a.severity, threshold: p.threshold })),
+		);
 		for (let i = 0; i < alerts.length; i++) {
 			const alert = alerts[i];
 			const alertId = `${id}-alert-${i}`;
@@ -344,6 +364,13 @@ async function main() {
 				[alertId, id, metricName ?? null, dbCondition, threshold, alert.severity, alert.failures, alert.recovery, cooldownSeconds, escalationSeconds],
 			);
 		}
+		// Disable explicit rules removed from the YAML (positional ids beyond the current list), so a
+		// deleted rule — e.g. a custom ssl_expiry threshold — stops applying. Rows are kept: incidents
+		// reference them.
+		await d1Query(
+			`UPDATE alert_rules SET enabled = 0 WHERE monitor_id = ? AND id LIKE ? AND CAST(substr(id, ?) AS INTEGER) >= ?`,
+			[id, `${id}-alert-%`, `${id}-alert-`.length + 1, alerts.length],
+		);
 
 		// Per-monitor channel routing. An explicit list pins the monitor to those channels;
 		// omitting the key (or giving an empty list) clears any per-monitor assignment so the
@@ -376,21 +403,44 @@ async function main() {
 			await d1Query(`UPDATE monitor_notification_channels SET enabled = 0 WHERE monitor_id = ?`, [id]);
 		}
 
-		// Add default SSL expiry rules if no ssl_expiry alerts are explicitly configured
-		const hasSslRule = alerts.some((a) => /ssl_expiry/i.test(a.condition));
-		const sslEnabled = !isInternal && (monitor.ssl ?? true);
-		if (!hasSslRule && sslEnabled && ['http', 'tcp'].includes(monitor.type)) {
-			await d1Query(
-				`INSERT OR IGNORE INTO alert_rules (id, monitor_id, metric_name, condition, threshold, severity, failure_count, recovery_count, cooldown_seconds, enabled)
-         VALUES (?, ?, 'ssl_expiry', 'lt', 7, 'warning', 1, 1, 0, 1)`,
-				[`${id}-ssl-warn`, id],
+		// Certificate rules, reconciled on every import (re-enabled when SSL is turned back on):
+		//   <id>-ssl-warn / <id>-ssl-crit — default expiry thresholds per severity, enabled unless an
+		//     explicit ssl_expiry rule of that severity exists. Their stored 7d / 1d are the caps; the
+		//     runtime scales them down for short-lived certificates (src/cert-policy.ts).
+		//   <id>-ssl-probe — "certificate check stale" incidents.
+		const sslRuleUpsert = `INSERT INTO alert_rules (id, monitor_id, metric_name, condition, threshold, severity, failure_count, recovery_count, cooldown_seconds, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, ?)
+         ON CONFLICT(id) DO UPDATE SET metric_name = excluded.metric_name, condition = excluded.condition,
+           threshold = excluded.threshold, severity = excluded.severity, enabled = excluded.enabled`;
+		const sslOn = sslCheck === 1;
+		await d1Query(sslRuleUpsert, [`${id}-ssl-warn`, id, 'ssl_expiry', 'lt', 7, 'warning', sslOn && !explicitSsl.hasWarning ? 1 : 0]);
+		await d1Query(sslRuleUpsert, [`${id}-ssl-crit`, id, 'ssl_expiry', 'lt', 1, 'critical', sslOn && !explicitSsl.hasCritical ? 1 : 0]);
+		await d1Query(sslRuleUpsert, [`${id}-ssl-probe`, id, 'ssl_probe', 'gt', 0, 'warning', sslOn ? 1 : 0]);
+		if (!sslOn) {
+			// Certificate checks are off for this monitor: close its certificate incidents (no notification).
+			const closed = await d1Query<{ id: string }>(
+				`UPDATE incidents SET status = 'resolved', resolved_at = ?, reason = COALESCE(reason, '') || ' — certificate checks disabled'
+         WHERE monitor_id = ? AND status = 'open'
+           AND alert_rule_id IN (SELECT id FROM alert_rules WHERE monitor_id = ? AND metric_name IN ('ssl_expiry', 'ssl_probe'))
+         RETURNING id`,
+				[new Date().toISOString(), id, id],
 			);
-			await d1Query(
-				`INSERT OR IGNORE INTO alert_rules (id, monitor_id, metric_name, condition, threshold, severity, failure_count, recovery_count, cooldown_seconds, enabled)
-         VALUES (?, ?, 'ssl_expiry', 'lt', 1, 'critical', 1, 1, 0, 1)`,
-				[`${id}-ssl-crit`, id],
-			);
+			if (closed.length > 0) console.log(`  closed ${closed.length} certificate incident(s): certificate checks disabled`);
 		}
+	}
+
+	// Certificate check capacity: the */5 certificate cron probes up to 4 monitors per run (1,152/day).
+	// Worst case a monitor in CRITICAL is re-checked every 15 min (96/day).
+	const sslMonitors = config.monitors.filter((m) => {
+		try {
+			return resolveSslSettings({ ...m, target: m.target }).sslCheck === 1;
+		} catch {
+			return false;
+		}
+	}).length;
+	console.log(`Certificate checks: ${sslMonitors} monitor(s); steady state ~${sslMonitors * 2}/day, worst case ${sslMonitors * 96}/day of 1152/day capacity.`);
+	if (sslMonitors * 96 > 1152) {
+		console.warn('Warning: if many certificates are critical at once, certificate re-checks will lag behind their 15-minute target.');
 	}
 
 	// Capacity check: the cron scheduler probes at most MAX_CHECKS_PER_RUN monitors/min directly. If the

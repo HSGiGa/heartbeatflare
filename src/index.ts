@@ -1,9 +1,9 @@
 // Worker entry point. One Worker, three entry points:
 //   fetch()     — status pages + JSON API (routes.ts)
 //   scheduled() — cron tick: probing, alerting, rollups, cleanup (scheduler.ts); the separate
-//                 */5 trigger runs the certificate-probe shadow check (cert-shadow.ts)
+//                 */5 trigger runs certificate monitoring (cert-monitor.ts)
 //   queue()     — notification delivery consumer (queue.ts)
-import { CERT_SHADOW_CRON, handleCertShadow } from './cert-shadow';
+import { CERT_CRON, handleCertificateTick } from './cert-monitor';
 import { configureLogging } from './log';
 import { handleQueue } from './queue';
 import { handleFetch } from './routes';
@@ -19,8 +19,8 @@ export default {
 		configureLogging(env);
 		// Each cron expression is its own invocation with its own CPU budget; keep certificate work
 		// off the per-minute availability tick.
-		if (event.cron === CERT_SHADOW_CRON) {
-			await handleCertShadow(env, event.scheduledTime);
+		if (event.cron === CERT_CRON) {
+			await handleCertificateTick(env, event.scheduledTime);
 			return;
 		}
 		await handleScheduled(env);

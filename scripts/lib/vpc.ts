@@ -72,7 +72,7 @@ export function validateVpcConfig(vpc: VpcConfig): void {
 // are the real hard rejects, run at config import. v1: internal monitors probe via a VPC binding, are
 // http/tcp only, and skip SSL. External monitors must not carry a vpc_binding.
 export function validateMonitorVpc(
-	monitor: { name: string; type: string; mode: string; ssl?: boolean; vpc_binding?: string },
+	monitor: { name: string; type: string; mode: string; ssl?: boolean | string; vpc_binding?: string },
 	vpcBindings: Set<string>,
 ): void {
 	if (monitor.mode === 'external') {

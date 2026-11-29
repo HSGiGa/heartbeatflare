@@ -88,6 +88,24 @@ async function withPublicEdgeCache(
 	return res;
 }
 
+// Certificate block of /api/status: null when SSL checks are off; `mode` tells a probed certificate
+// from an edge-managed one. The endpoint is only shown to authenticated callers (like `target`).
+function certificateApi(m: MonitorDbRow, showAll: boolean) {
+	if (m.ssl_edge_managed === 1) return { mode: 'edge-managed' as const };
+	if (m.ssl_check !== 1) return null;
+	return {
+		mode: 'direct-tls' as const,
+		status: m.cert_status ?? 'UNKNOWN',
+		probe_status: m.cert_probe_status ?? 'UNKNOWN',
+		not_after: m.ssl_not_after ?? null,
+		issuer: m.ssl_issuer ?? null,
+		hostname_matches: m.cert_hostname_matches === null || m.cert_hostname_matches === undefined ? null : m.cert_hostname_matches === 1,
+		last_success_at: m.cert_last_success_at ?? null,
+		last_attempt_at: m.cert_last_attempt_at ?? null,
+		endpoint: showAll ? (m.cert_endpoint ?? null) : null,
+	};
+}
+
 async function fetchMonitorRows(env: Env, showAll: boolean): Promise<MonitorDbRow[]> {
 	const visFilter = showAll ? '' : `AND m.visibility = 'public'`;
 	const { results } = await env.DB.prepare(
@@ -96,9 +114,19 @@ async function fetchMonitorRows(env: Env, showAll: boolean): Promise<MonitorDbRo
 		        m.created_at, m.updated_at,
 		        ms.status, ms.last_check_at, ms.last_success_at,
 		        ms.consecutive_failures, ms.consecutive_successes,
-		        ms.active_incident_id, ms.ssl_not_after, ms.ssl_issuer
+		        ms.active_incident_id,
+		        m.ssl_check, m.ssl_edge_managed,
+		        CASE WHEN m.ssl_check = 1 THEN cs.not_after END AS ssl_not_after,
+		        CASE WHEN m.ssl_check = 1 THEN cs.issuer END AS ssl_issuer,
+		        CASE WHEN m.ssl_check = 1 THEN cs.certificate_status END AS cert_status,
+		        CASE WHEN m.ssl_check = 1 THEN cs.probe_status END AS cert_probe_status,
+		        CASE WHEN m.ssl_check = 1 THEN cs.last_success_at END AS cert_last_success_at,
+		        CASE WHEN m.ssl_check = 1 THEN cs.last_attempt_at END AS cert_last_attempt_at,
+		        CASE WHEN m.ssl_check = 1 THEN cs.hostname_matches END AS cert_hostname_matches,
+		        CASE WHEN m.ssl_check = 1 THEN cs.hostname || ':' || cs.port END AS cert_endpoint
 		 FROM monitors m
 		 LEFT JOIN monitor_state ms ON ms.monitor_id = m.id
+		 LEFT JOIN certificate_state cs ON cs.monitor_id = m.id
 		 WHERE m.enabled = 1 ${visFilter}
 		 ORDER BY m.name`,
 	).all<MonitorDbRow>();
@@ -175,6 +203,7 @@ async function handleStatusApi(env: Env, showAll: boolean): Promise<Response> {
 				active_incident_id: m.active_incident_id,
 				ssl_not_after: m.ssl_not_after ?? null,
 				ssl_issuer: m.ssl_issuer ?? null,
+				certificate: certificateApi(m, showAll),
 			},
 			alert_rules: showAll
 				? (rulesByMonitor.get(m.id) ?? []).map((r) => ({

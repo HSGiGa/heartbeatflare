@@ -3,7 +3,7 @@
 // handshake or sending application data, and must free its Wasm-side state.
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { certificateMetadata, liveProbes, probeCertificate, type CertProbeResult } from '../src/cert-probe';
-import { certEndpoint } from '../src/cert-shadow';
+import { certEndpoint } from '../src/cert-monitor';
 
 const ports = inject('tlsPorts');
 const HOST = '127.0.0.1';
@@ -117,8 +117,8 @@ describe('certificate probe: failures', () => {
 	});
 
 	it('silent server times out', async () => {
-		const r = await probeCertificate({ hostname: HOST, port: ports.silent }, { timeoutMs: 300 });
-		expect(r).toMatchObject({ ok: false, kind: 'timeout' });
+		const r = await probeCertificate({ hostname: HOST, port: ports.silent }, { handshakeTimeoutMs: 300 });
+		expect(r).toMatchObject({ ok: false, kind: 'handshake_timeout', error: 'handshake timed out' });
 	});
 
 	it('a stalled socket write still honours the deadline', async () => {
@@ -131,8 +131,8 @@ describe('certificate probe: failures', () => {
 			readable: new ReadableStream(),
 			close: async () => {},
 		} as unknown as Socket;
-		const r = await probeCertificate({ hostname: 'stall.test', port: 443 }, { timeoutMs: 200, connector: () => fake });
-		expect(r).toMatchObject({ ok: false, kind: 'timeout', error: 'handshake write timed out' });
+		const r = await probeCertificate({ hostname: 'stall.test', port: 443 }, { handshakeTimeoutMs: 200, connector: () => fake });
+		expect(r).toMatchObject({ ok: false, kind: 'handshake_timeout', error: 'handshake write timed out' });
 	});
 
 	it('invalid targets are rejected before connecting', async () => {
