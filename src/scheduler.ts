@@ -5,7 +5,7 @@
 import { CONNECTIVITY_CLASS, evaluateAlerts, storeHeartbeatMiss, storeResult } from './alerts';
 import { MAX_CHECKS_PER_RUN, MAX_CONCURRENT_CHECKS } from './limits';
 import { log } from './log';
-import { dnsCheck, httpCheck, sslProbe, tcpCheck } from './probes';
+import { dnsCheck, httpCheck, tcpCheck } from './probes';
 import { schedulerStaleness } from './staleness';
 import type { ActiveIncident, ActiveIncidentRow, AlertRuleDbRow, MonitorRow, NotificationMessage, ProbeResult, RuntimeEnv, VpcBinding } from './types';
 
@@ -93,18 +93,9 @@ async function runExternalCheck(
 	probeHeaders?: Record<string, string>,
 ): Promise<void> {
 	const executionId = crypto.randomUUID();
-	let sslHostname: string | null = null;
-	if (monitor.ssl_check === 1 && monitor.scrape_url) {
-		if (monitor.scrape_url.startsWith('https://')) {
-			sslHostname = new URL(monitor.scrape_url).hostname;
-		} else if (monitor.type === 'tcp') {
-			sslHostname = monitor.scrape_url.split(':')[0] ?? null;
-		}
-	}
-	const doSslProbe = sslHostname !== null;
 
 	// Resolve custom HTTP headers up front: a missing secret fails the check WITHOUT probing, so the
-	// literal ${VAR} placeholder never reaches the target (and no SSL probe is wasted either).
+	// literal ${VAR} placeholder never reaches the target.
 	let resolvedHeaders: Record<string, string> | undefined;
 	let headerError: string | undefined;
 	if (monitor.type === 'http' && probeHeaders) {
@@ -123,21 +114,13 @@ async function runExternalCheck(
 
 	const preError = headerError ?? bindingError;
 	let result: ProbeResult;
-	let sslInfo: { daysLeft: number; notAfter: string; issuer: string } | null = null;
 	if (preError) {
 		result = { status: 'down', latency_ms: 0, error: preError };
 	} else {
-		[result, sslInfo] = await Promise.all([
-			monitor.type === 'tcp' ? tcpCheck(monitor.scrape_url!, connector) :
-			monitor.type === 'dns' ? dnsCheck(monitor.scrape_url!) :
-			httpCheck(monitor.scrape_url!, monitor.ssl_check === 1, resolvedHeaders, fetcher, monitor.expected_status, monitor.body_match),
-			doSslProbe ? sslProbe(sslHostname!) : Promise.resolve(null),
-		]);
-	}
-	if (sslInfo) {
-		result.ssl_days_left = sslInfo.daysLeft;
-		result.ssl_not_after = sslInfo.notAfter;
-		result.ssl_issuer = sslInfo.issuer;
+		result =
+			monitor.type === 'tcp' ? await tcpCheck(monitor.scrape_url!, connector) :
+			monitor.type === 'dns' ? await dnsCheck(monitor.scrape_url!) :
+			await httpCheck(monitor.scrape_url!, monitor.ssl_check === 1, resolvedHeaders, fetcher, monitor.expected_status, monitor.body_match);
 	}
 	const { newFailures, newSuccesses } = await storeResult(env, monitor, result, executionId, now);
 	await evaluateAlerts(env, monitor, result, newFailures, newSuccesses, now, rules, activeByClass);

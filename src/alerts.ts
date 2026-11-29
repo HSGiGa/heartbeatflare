@@ -39,14 +39,6 @@ export async function storeResult(
 	const lat = result.latency_ms > 0 ? result.latency_ms : null;
 	const hour = now.slice(0, 13);  // YYYY-MM-DDTHH
 
-	// Only update SSL columns when values actually changed — certs renew a few times per year at most
-	const bindSslNotAfter = result.ssl_not_after != null && result.ssl_not_after !== monitor.ssl_not_after
-		? result.ssl_not_after
-		: null;
-	const bindSslIssuer = result.ssl_issuer != null && result.ssl_issuer !== monitor.ssl_issuer
-		? result.ssl_issuer
-		: null;
-
 	// Only write a raw metric_series row when actionable: failure, transition, or first sample of the hour
 	const writeMetric =
 		result.status === 'down' ||
@@ -55,17 +47,15 @@ export async function storeResult(
 
 	const statements: D1PreparedStatement[] = [
 		env.DB.prepare(
-			`INSERT INTO monitor_state (monitor_id, status, last_check_at, last_success_at, consecutive_failures, consecutive_successes, ssl_not_after, ssl_issuer)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`INSERT INTO monitor_state (monitor_id, status, last_check_at, last_success_at, consecutive_failures, consecutive_successes)
+			 VALUES (?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(monitor_id) DO UPDATE SET
 			   status = excluded.status,
 			   last_check_at = excluded.last_check_at,
 			   last_success_at = CASE WHEN excluded.status = 'up' THEN excluded.last_check_at ELSE last_success_at END,
 			   consecutive_failures = excluded.consecutive_failures,
-			   consecutive_successes = excluded.consecutive_successes,
-			   ssl_not_after = COALESCE(excluded.ssl_not_after, ssl_not_after),
-			   ssl_issuer    = COALESCE(excluded.ssl_issuer, ssl_issuer)`,
-		).bind(monitor.id, result.status, now, result.status === 'up' ? now : null, failures, successes, bindSslNotAfter, bindSslIssuer),
+			   consecutive_successes = excluded.consecutive_successes`,
+		).bind(monitor.id, result.status, now, result.status === 'up' ? now : null, failures, successes),
 		env.DB.prepare(upsertHourlySql).bind(monitor.id, hour, upVal, lat, lat !== null ? 1 : 0),
 	];
 
@@ -124,8 +114,8 @@ export async function storeHeartbeatMiss(env: Env, monitor: MonitorRow, missed: 
 
 /**
  * Evaluates alert rules against a check result. Connectivity (metric_name IS NULL) and
- * metric-class incidents (e.g. ssl_expiry) are tracked independently: an open SSL incident
- * no longer suppresses a connectivity down-incident, and vice versa.
+ * metric-class incidents (latency) are tracked independently. Certificate incidents (ssl_expiry,
+ * ssl_probe) are owned by cert-monitor.ts and never touched here.
  *
  * `activeByClass` maps a metric class → its open incident, derived once per scheduler tick
  * from the incidents table (single source of truth). The connectivity class uses the
@@ -149,7 +139,6 @@ export async function evaluateAlerts(
 	activeByClass: Map<string, ActiveIncident>,
 ): Promise<void> {
 	const connInc = activeByClass.get(CONNECTIVITY_CLASS);
-	const sslInc = activeByClass.get('ssl_expiry');
 	const latInc = activeByClass.get('latency');
 
 	// --- Connectivity incidents (metric_name IS NULL) ---
@@ -205,56 +194,8 @@ export async function evaluateAlerts(
 		}
 	}
 
-	// --- SSL-expiry incidents (metric_name = 'ssl_expiry'), fully independent of connectivity ---
-	if (result.ssl_days_left !== undefined) {
-		const sslRules = rules
-			.filter((r) => r.metric_name === 'ssl_expiry' && r.condition === 'lt')
-			.sort((a, b) => a.threshold - b.threshold); // ascending: smallest threshold (critical) matches first
-
-		if (sslInc) {
-			// Recovery: close the SSL incident once the cert no longer triggers any rule
-			const stillTriggered = sslRules.some((r) => result.ssl_days_left! < r.threshold);
-			if (!stillTriggered) {
-				await env.DB.prepare(`UPDATE incidents SET status = 'resolved', resolved_at = ? WHERE id = ?`).bind(now, sslInc.id).run();
-				log('info', 'incident.resolved', { monitorId: monitor.id, incidentId: sslInc.id, class: 'ssl_expiry' });
-				await (env.NOTIFICATION_QUEUE as Queue<NotificationMessage>).send({
-					incidentId: sslInc.id,
-					monitorId: monitor.id,
-					monitorName: monitor.name,
-					eventType: 'recovered',
-					count: newSuccesses,
-				});
-			}
-		} else {
-			// Creation: open an SSL incident at the highest matching severity
-			for (const rule of sslRules) {
-				if (result.ssl_days_left < rule.threshold) {
-					const reason =
-						result.ssl_days_left <= 0
-							? 'SSL certificate has expired'
-							: `SSL cert expires in ${result.ssl_days_left} day(s)`;
-					const incidentId = crypto.randomUUID();
-					await env.DB.prepare(
-						`INSERT INTO incidents (id, monitor_id, alert_rule_id, status, severity, started_at, reason)
-						 VALUES (?, ?, ?, 'open', ?, ?, ?)`,
-					).bind(incidentId, monitor.id, rule.id, rule.severity, now, reason).run();
-					log('info', 'incident.open', { monitorId: monitor.id, incidentId, severity: rule.severity, class: 'ssl_expiry' });
-					await (env.NOTIFICATION_QUEUE as Queue<NotificationMessage>).send({
-						incidentId,
-						monitorId: monitor.id,
-						monitorName: monitor.name,
-						eventType: 'down',
-						count: 1,
-						error: reason,
-					});
-					break;
-				}
-			}
-		}
-	}
-
 	// --- Latency incidents (metric_name = 'latency'), fully independent of connectivity ---
-	// Single-sample trigger (like ssl_expiry): a latency rule's failure_count/recovery_count are NOT
+	// Single-sample trigger: a latency rule's failure_count/recovery_count are NOT
 	// enforced — cooldown_seconds is the flap guard. Only meaningful on an 'up' sample; a 'down' sample's
 	// latency is time-to-failure, and connectivity already owns that signal.
 	if (result.status === 'up') {

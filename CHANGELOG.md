@@ -5,6 +5,58 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-11-29
+
+Certificate expiry is now read directly from the TLS handshake of the monitored endpoint
+([#78](https://github.com/HSGiGa/heartbeatflare/issues/78)). The external sources were broken:
+ssl-checker.io's domain expired and crt.sh lags behind, so stored expiry dates went stale and
+alerts fired for certificates that had long been replaced.
+
+### Breaking
+
+- **`type: tcp` monitors no longer check certificates by default.** Before 1.4.0 they checked the
+  host's port-443 certificate, which says nothing about MQTT, RTMP or other services. Set
+  `ssl: true` on tcp monitors whose port speaks TLS directly (e.g. MQTTS 8883); the import prints a
+  note for every tcp monitor affected. STARTTLS protocols are not supported.
+- Certificate alerts are separate events (`ssl_expiring`, `ssl_critical`, `ssl_expired`,
+  `ssl_renewed`, `ssl_probe_stale`, `ssl_probe_recovered`) instead of "DOWN — 1 consecutive
+  failure". Webhook payloads use `status: warning` for expiring/stale certificates and carry a
+  `certificate` object.
+
+### Added
+
+- Native certificate probe (rustls in WebAssembly over `cloudflare:sockets`) on its own
+  `*/5 * * * *` cron: TLS 1.2 and 1.3, RSA and ECDSA, SNI, the monitor's real port, expired and
+  self-signed certificates reported as-is. New `certificate_state` table (migration 0005).
+- Adaptive scheduling (12 h normally, down to 15 min for critical certificates) and thresholds that
+  scale with the certificate lifetime (≤ 7 d warning / ≤ 1 d critical; explicit `ssl_expiry < N`
+  rules apply literally).
+- Renewal confirmation: a newer certificate must be seen twice before it replaces the known one, so
+  load-balanced backends with different certificates do not flap.
+- "Certificate check stale" incidents when no certificate could be read for too long; a failed check
+  never changes the known certificate or its alerts.
+- `ssl: edge` for hosts whose certificate is managed by a proxy/CDN edge (e.g. Cloudflare-proxied
+  hosts, which Worker sockets cannot reach); `ssl_sni` to override the TLS server name.
+- Status page badge shows `cert unknown` / `cert stale` / `edge-managed` / name mismatch;
+  `/api/status` adds `state.certificate`.
+- `CERT_PROBE_MODE` var (`active` | `off`) to switch certificate monitoring off without a code change.
+
+### Removed
+
+- ssl-checker.io and crt.sh lookups. Open certificate incidents from the old path are resolved by
+  the first successful native check (one "SSL OK" notification each) — or closed silently on import
+  when certificate checks are off for that monitor.
+
+### Changed
+
+- Import disables explicit alert rules that were removed from the YAML.
+
+### Notes
+
+- A cold certificate probe uses roughly 14–28 ms CPU, above the Free plan's 10 ms per invocation.
+  This runs in its own cron invocation and is accepted; watch CPU and exceeded-CPU errors for the
+  `*/5` trigger in Workers analytics.
+
 ## [1.3.5] - 2026-07-24
 
 ### Fixed

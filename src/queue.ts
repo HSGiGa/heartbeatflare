@@ -2,7 +2,7 @@
 // and the scheduler); delivers to the monitor's channels and records each attempt in notification_deliveries.
 import { log } from './log';
 import { fetchNotificationChannels, sendToChannel } from './notify';
-import type { NotificationMessage } from './types';
+import { SSL_EVENT_TYPES, type NotificationEventType, type NotificationMessage, type SslEventDetails } from './types';
 
 // Exponential backoff for failed notification deliveries, tuned for transient downstream outages
 // (Mattermost/Telegram 5xx/429/timeouts): fast first retries catch brief blips, capped growth avoids
@@ -18,14 +18,14 @@ export function retryDelaySeconds(attempts: number): number {
 	return Math.round(base / 2 + Math.random() * (base / 2));
 }
 
-function asNotificationMessage(value: unknown): NotificationMessage | null {
+export function asNotificationMessage(value: unknown): NotificationMessage | null {
 	if (!value || typeof value !== 'object') return null;
 	const msg = value as Partial<NotificationMessage>;
 	if (
 		typeof msg.incidentId !== 'string' ||
 		typeof msg.monitorId !== 'string' ||
 		typeof msg.monitorName !== 'string' ||
-		(msg.eventType !== 'down' && msg.eventType !== 'recovered' && msg.eventType !== 'escalation') ||
+		!isEventType(msg.eventType) ||
 		typeof msg.count !== 'number'
 	) {
 		return null;
@@ -37,6 +37,28 @@ function asNotificationMessage(value: unknown): NotificationMessage | null {
 		eventType: msg.eventType,
 		count: msg.count,
 		error: typeof msg.error === 'string' ? msg.error : undefined,
+		details: asDetails(msg.details),
+	};
+}
+
+function isEventType(value: unknown): value is NotificationEventType {
+	return value === 'down' || value === 'recovered' || value === 'escalation' || (SSL_EVENT_TYPES as readonly unknown[]).includes(value);
+}
+
+// Keeps only the known, correctly-typed detail fields; anything else in a queued body is dropped.
+function asDetails(value: unknown): SslEventDetails | undefined {
+	if (!value || typeof value !== 'object') return undefined;
+	const d = value as Record<string, unknown>;
+	if (typeof d.endpoint !== 'string') return undefined;
+	const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+	return {
+		endpoint: d.endpoint,
+		notAfter: str(d.notAfter),
+		issuer: str(d.issuer),
+		remainingMs: typeof d.remainingMs === 'number' && Number.isFinite(d.remainingMs) ? d.remainingMs : undefined,
+		lastSuccessAt: d.lastSuccessAt === null ? null : str(d.lastSuccessAt),
+		reason: str(d.reason),
+		renewed: typeof d.renewed === 'boolean' ? d.renewed : undefined,
 	};
 }
 

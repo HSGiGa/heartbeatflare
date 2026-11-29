@@ -16,6 +16,8 @@ import m02 from '../migrations/0002_monitor_vpc_binding.sql?raw';
 import m03 from '../migrations/0003_check_lease.sql?raw';
 // @ts-expect-error vite ?raw import
 import m04 from '../migrations/0004_http_check_fields.sql?raw';
+// @ts-expect-error vite ?raw import
+import m05 from '../migrations/0005_certificate_state.sql?raw';
 
 const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
 const expectedSiteTitle = env.SITE_TITLE?.trim() || 'HeartbeatFlare';
@@ -96,7 +98,7 @@ async function applyMigration(sql: string) {
 }
 
 beforeAll(async () => {
-	for (const sql of [m01, m02, m03, m04]) {
+	for (const sql of [m01, m02, m03, m04, m05]) {
 		await applyMigration(sql as string);
 	}
 	await env.DB.prepare(

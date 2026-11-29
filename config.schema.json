@@ -64,7 +64,7 @@
 		},
 		"notification_templates": {
 			"type": "object",
-			"description": "Optional custom notification text templates by event type. Placeholders: {monitor}, {count}, {error}, {status}.",
+			"description": "Optional custom notification text templates by event type. Placeholders: {monitor}, {count}, {error}, {status}; certificate events also {endpoint}, {not_after}, {issuer}, {days_left}, {reason}.",
 			"additionalProperties": false,
 			"minProperties": 1,
 			"properties": {
@@ -79,7 +79,13 @@
 				"escalation": {
 					"type": "string",
 					"minLength": 1
-				}
+				},
+				"ssl_expiring": { "type": "string", "minLength": 1 },
+				"ssl_critical": { "type": "string", "minLength": 1 },
+				"ssl_expired": { "type": "string", "minLength": 1 },
+				"ssl_renewed": { "type": "string", "minLength": 1 },
+				"ssl_probe_stale": { "type": "string", "minLength": 1 },
+				"ssl_probe_recovered": { "type": "string", "minLength": 1 }
 			}
 		},
 		"maintenance_window": {
@@ -438,8 +444,12 @@
 					"default": "private"
 				},
 				"ssl": {
-					"type": "boolean",
-					"default": true
+					"description": "Certificate expiry checks, read directly from the TLS handshake. type http: on by default for https:// targets. type tcp: OFF by default; true = this port speaks TLS directly (STARTTLS is not supported). \"edge\" = the certificate is managed by a proxy/CDN edge (e.g. Cloudflare-proxied hosts, which Worker sockets cannot reach): not probed, no alerts, shown as edge-managed.",
+					"oneOf": [{ "type": "boolean" }, { "const": "edge" }]
+				},
+				"ssl_sni": {
+					"type": "string",
+					"description": "TLS server name to send when it differs from the target host. Only with certificate checks on."
 				},
 				"target": {
 					"type": "string",

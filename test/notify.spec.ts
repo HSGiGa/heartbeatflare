@@ -1,6 +1,7 @@
 import { env } from 'cloudflare:test';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { _resetEmailDestinationCacheForTest, renderMessage, sendToChannel } from '../src/notify';
+import { _resetEmailDestinationCacheForTest, formatDuration, renderMessage, sendToChannel } from '../src/notify';
+import { asNotificationMessage } from '../src/queue';
 import type { NotificationChannelDbRow, NotificationMessage } from '../src/types';
 // @ts-expect-error vite ?raw import
 import m01 from '../migrations/0001_initial_schema.sql?raw';
@@ -492,5 +493,63 @@ describe('sendToChannel email', () => {
 			status: 'failed',
 			error: 'email.sending.error.invalid_request_schema with detail',
 		});
+	});
+});
+
+describe('certificate notifications', () => {
+	const ssl = (eventType: NotificationMessage['eventType'], details: NotificationMessage['details'] = {}) =>
+		({ incidentId: 'i', monitorId: 'm', monitorName: 'Portal', eventType, count: 1, details: { endpoint: 'portal.example.com:443', ...details } }) as NotificationMessage;
+	const until = { notAfter: '2027-01-31T12:00:00.000Z', issuer: "Let's Encrypt YE1" };
+
+	it('renders each event as a certificate message, never as DOWN', () => {
+		expect(renderMessage(ssl('ssl_expiring', { ...until, remainingMs: (6 * 24 + 14) * 3_600_000 }))).toBe(
+			"⚠️ **SSL WARNING — Portal** (portal.example.com:443): certificate expires in 6 d 14 h (2027-01-31 12:00 UTC, Let's Encrypt YE1)",
+		);
+		expect(renderMessage(ssl('ssl_critical', { ...until, remainingMs: 5 * 3_600_000 }))).toContain('🔴 **SSL CRITICAL — Portal**');
+		expect(renderMessage(ssl('ssl_expired', until))).toBe("🔴 **SSL EXPIRED — Portal** (portal.example.com:443): certificate expired on 2027-01-31 12:00 UTC (Let's Encrypt YE1)");
+		expect(renderMessage(ssl('ssl_renewed', { ...until, renewed: true }))).toBe(
+			"✅ **SSL RENEWED — Portal** (portal.example.com:443): new certificate valid until 2027-01-31 12:00 UTC, Let's Encrypt YE1",
+		);
+		expect(renderMessage(ssl('ssl_renewed', { ...until, renewed: false }))).toContain('✅ **SSL OK — Portal**');
+		expect(renderMessage(ssl('ssl_probe_stale', { lastSuccessAt: null, reason: 'connect_timeout: connect timed out' }))).toBe(
+			'⚠️ **SSL CHECK STALE — Portal** (portal.example.com:443): no successful check yet (connect_timeout: connect timed out); current certificate validity is unknown',
+		);
+		expect(renderMessage(ssl('ssl_probe_recovered', until))).toContain('✅ **SSL CHECK RECOVERED — Portal**');
+	});
+
+	it('custom templates get certificate placeholders', () => {
+		const msg = ssl('ssl_expiring', { ...until, remainingMs: 6.5 * 86_400_000 });
+		expect(renderMessage(msg, { ssl_expiring: '{monitor} {status} {endpoint} {days_left}d {not_after} {issuer}' })).toBe(
+			"Portal SSL WARNING portal.example.com:443 6d 2027-01-31 12:00 UTC Let's Encrypt YE1",
+		);
+	});
+
+	it('formats durations', () => {
+		expect(formatDuration(0)).toBe('0 min');
+		expect(formatDuration(21.6 * 3_600_000)).toBe('21 h 36 min');
+		expect(formatDuration(2.5 * 86_400_000)).toBe('2 d 12 h');
+	});
+
+	it('the queue accepts certificate events and keeps only known detail fields', () => {
+		const parsed = asNotificationMessage({ ...ssl('ssl_expired', { ...until, junk: 'x' } as never), extra: 1 });
+		expect(parsed).toMatchObject({ eventType: 'ssl_expired', details: { endpoint: 'portal.example.com:443', notAfter: until.notAfter, issuer: until.issuer } });
+		expect(parsed!.details).not.toHaveProperty('junk');
+		expect(asNotificationMessage({ ...ssl('ssl_expired'), eventType: 'bogus' })).toBeNull();
+	});
+});
+
+describe('sendToChannel webhook: certificate events', () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it('maps certificate events to warning/error/recovered and includes the certificate block', async () => {
+		const channel = await upsertWebhookChannel('webhook-ssl', { url: '${TEST_WEBHOOK_URL}' });
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok', { status: 200 }));
+		const base = { incidentId: 'notify-incident', monitorId: 'notify-monitor', monitorName: 'Portal', count: 1, details: { endpoint: 'p.example.com:443', notAfter: '2027-01-31T12:00:00.000Z' } };
+		for (const eventType of ['ssl_expiring', 'ssl_expired', 'ssl_renewed'] as const) {
+			await sendToChannel(env, channel, { ...base, eventType }, '2026-06-14T00:00:07Z', 1);
+		}
+		const bodies = fetchSpy.mock.calls.map(([, init]) => JSON.parse(String((init as RequestInit).body)) as { status: string; eventType: string; certificate: unknown });
+		expect(bodies.map((b) => b.status)).toEqual(['warning', 'error', 'recovered']);
+		expect(bodies[0]!.certificate).toEqual(base.details);
 	});
 });

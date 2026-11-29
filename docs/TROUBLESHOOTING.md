@@ -149,3 +149,20 @@ Worker keeps its `workers.dev` route enabled, or adjust the smoke-test URL extra
 every npm script — don't edit it by hand. If it looks stale, regenerate with `npm run wrangler:generate`
 (or just run `npm run dev` / `npm test`). If bindings are missing, check `provision` actually created
 the D1/queue and that `deploy.name` matches.
+
+## Certificate checks
+
+- **`cert unknown` badge** — no certificate has been read yet. New or changed monitors are checked
+  within a few `*/5` cron runs (up to 4 monitors per run).
+- **`cert stale` badge / "SSL CHECK STALE" notification** — the certificate could not be read for too
+  long; the last known certificate is kept and its alerts are unchanged. See `cert_probe.result`
+  in Workers Logs for the reason:
+  - *proxy request failed / cannot connect to the specified address*: the host is behind Cloudflare's
+    proxy, which Worker sockets cannot reach. Set `ssl: edge` on the monitor.
+  - `connect_timeout`: the port is not reachable from Cloudflare's egress (firewall / IP allowlist).
+  - `closed` / `handshake_timeout` on a tcp monitor: the port does not speak TLS directly (plain or
+    STARTTLS protocol). Remove `ssl: true`.
+- **`⚠ name mismatch`** — the certificate served does not cover the monitored host name (or the
+  `ssl_sni` you set).
+- **High CPU on the `*/5` trigger** — a cold certificate probe uses ~14–28 ms CPU (Free plan limit:
+  10 ms). Set the `CERT_PROBE_MODE` var to `off` to pause certificate monitoring without a code change.

@@ -418,9 +418,33 @@ per monitor (`429`), and repeated beats well inside the interval are accepted wi
 
 ### SSL/TLS expiry checks
 
-For `http` and `tcp` monitors, add an `ssl_expiry` alert condition (TCP monitors also need
-`ssl: true`). Two default rules (`< 7` warning, `< 1` critical) are added automatically unless you
-configure your own. SSL incidents are tracked independently from connectivity incidents.
+Certificates are read directly from the TLS handshake of the monitored endpoint (no external
+services) by a separate cron every 5 minutes; each certificate is re-checked every 12 h, more often as
+it approaches expiry.
+
+| Monitor | Default | Setting |
+|---|---|---|
+| `type: http`, `https://` target | **on** | `ssl: false` turns it off |
+| `type: http`, `http://` target | never | — |
+| `type: tcp` | **off** (since 1.4.0) | `ssl: true` when the port speaks TLS directly (e.g. MQTTS 8883). STARTTLS protocols (SMTP 587, …) are not supported |
+| Cloudflare-proxied host | — | `ssl: edge`: not probed (Worker sockets cannot reach Cloudflare IPs), shown as *edge-managed*, no alerts |
+| dns, heartbeat, `mode: internal` | never | — |
+
+```yaml
+- name: Platform MQTTS
+  type: tcp
+  target: mqtt.example.com:8883
+  ssl: true
+  ssl_sni: mqtt.example.com   # optional: TLS server name when it differs from the target host
+```
+
+Alerts: default warning/critical thresholds adapt to the certificate lifetime (at most 7 days /
+1 day; e.g. 24 h / 6 h for a 6-day certificate). An explicit `ssl_expiry < N` rule of a severity
+replaces that severity's default and applies literally; with both severities explicit, warning must
+be greater than critical. If no certificate could be read for a while (24 h normally, down to 1 h for
+critical certificates), a separate "certificate check stale" notification is sent — a failed check
+never changes the known certificate or its alerts. SSL incidents are tracked independently from
+connectivity incidents.
 
 ## `alerts`
 
@@ -509,8 +533,10 @@ pending; runtime delivery skips unverified recipients with a warning instead of 
 are filtered at runtime against verified Email Routing destination addresses.
 
 **Custom message text:** Slack, Telegram, webhook and email channels can override the notification text
-with `templates.down`, `templates.recovered` and `templates.escalation`. Supported placeholders:
-`{monitor}`, `{count}`, `{error}`, `{status}`.
+with `templates.down`, `templates.recovered` and `templates.escalation`, and certificate events with
+`templates.ssl_expiring`, `ssl_critical`, `ssl_expired`, `ssl_renewed`, `ssl_probe_stale`,
+`ssl_probe_recovered`. Supported placeholders: `{monitor}`, `{count}`, `{error}`, `{status}`; certificate
+events also `{endpoint}`, `{not_after}`, `{issuer}`, `{days_left}`, `{reason}`.
 
 ```yaml
   - name: Ops Webhook
@@ -531,6 +557,7 @@ Common channel fields:
 - `templates.down`: optional message text for incident-open notifications.
 - `templates.recovered`: optional message text for recovery notifications.
 - `templates.escalation`: optional message text for escalation reminders.
+- `templates.ssl_*`: optional message text for certificate events (see above).
 
 Type-specific fields:
 
@@ -563,7 +590,13 @@ Type-specific fields:
 }
 ```
 
-`errorMessage`, `message` and `cronTimestamp` are optional. Use `headers` for authentication,
+`status` is `error` or `recovered` for availability events. Certificate events (`eventType`
+`ssl_expiring`, `ssl_critical`, `ssl_expired`, `ssl_renewed`, `ssl_probe_stale`,
+`ssl_probe_recovered`) use `warning` (expiring, stale), `error` (critical, expired) or `recovered`, and
+add a `certificate` object: `endpoint`, `notAfter`, `issuer`, `remainingMs`, `lastSuccessAt`,
+`reason`, `renewed`.
+
+`errorMessage`, `message`, `certificate` and `cronTimestamp` are optional. Use `headers` for authentication,
 e.g. `Authorization: Bearer ${DEMO_WEBHOOK_TOKEN}`.
 
 ## `auth` (optional)

@@ -104,10 +104,10 @@ delivers it). There are no Service Bindings and no separate Workers.
 | HTTP/HTTPS | `fetch()` with a 10s timeout; `res.ok` = up |
 | TCP port | `connect()` from `cloudflare:sockets`, 10s timeout |
 | DNS | DoH query to `cloudflare-dns.com/dns-query`; non-empty answer = up |
-| SSL/TLS expiry | external API (ssl-checker.io, fallback crt.sh) — see SSL section |
+| SSL/TLS expiry | native TLS probe (rustls/Wasm) on its own `*/5` cron — see SSL section |
 
-SSL expiry is probed alongside HTTP/TCP checks when the monitor has `ssl_check = 1`
-and a derivable hostname.
+Certificate expiry is not part of the availability check: it is monitored separately by
+`src/cert-monitor.ts` for monitors with `ssl_check = 1`.
 
 #### External vs internal monitors (Workers VPC)
 
@@ -180,12 +180,11 @@ or the `__connectivity__` sentinel when `metric_name IS NULL`).
 - **Connectivity** (metric_name NULL): opens an incident after `failure_count`
   consecutive failures (subject to `cooldown_seconds`), resolves after
   `recovery_count` consecutive successes.
-- **SSL expiry** (metric_name `ssl_expiry`): opens at the highest matching
-  severity when `ssl_days_left < threshold`, resolves when the cert no longer
-  triggers any rule.
+- **Latency** (metric_name `latency`): single-sample trigger on `up` samples.
 
-The two classes do **not** block each other. An open SSL-warning does not suppress a connectivity
-down-incident.
+Certificate incidents (`ssl_expiry`, `ssl_probe`) are owned by the certificate cron
+(`src/cert-monitor.ts`, see SSL section) and never touched by `evaluateAlerts`. Classes do **not**
+block each other: an open SSL warning does not suppress a connectivity down-incident.
 
 Incident open/resolve writes go through one `DB.batch()`:
 
@@ -243,7 +242,9 @@ type                  -- http | tcp | dns | heartbeat; plain TEXT, no CHECK
 mode                  -- external | internal
 visibility            -- public | private  (controls status page exposure)
 scrape_url            -- target (URL / host:port / hostname); NULL for heartbeat (push) monitors
-ssl_check             -- 1 = also probe TLS cert expiry for this monitor (0 for heartbeat / internal)
+ssl_check             -- 1 = monitor the TLS certificate (https default; tcp only with ssl: true; 0 for dns/heartbeat/internal)
+ssl_sni               -- optional TLS server name when it differs from the target host
+ssl_edge_managed      -- 1 = `ssl: edge`: certificate managed by a proxy/CDN edge — not probed, no alerts
 vpc_binding           -- mode: internal only: name of the deploy.vpc binding probed through; NULL otherwise
 interval_seconds      -- probe interval; for heartbeat, the expected beat period
 enabled
@@ -269,9 +270,11 @@ enabled
 
 For connectivity rules `metric_name IS NULL` — the condition evaluates the check
 result (up/down) directly. SSL-expiry rules use `metric_name = 'ssl_expiry'` with
-`condition = 'lt'` and a day threshold (e.g. `lt 7` warning, `lt 1` critical).
-The import step auto-adds default SSL rules (7-day warning, 1-day critical) for
-http/tcp monitors with `ssl` enabled when none are specified.
+`condition = 'lt'` and a day threshold. The import step reconciles per monitor:
+`<id>-ssl-warn` / `<id>-ssl-crit` default rules are enabled for each severity that has no explicit
+rule (their 7d / 1d are caps — the runtime scales them down for short-lived certificates), and
+`<id>-ssl-probe` (metric_name `ssl_probe`) backs "certificate check stale" incidents. All three are
+disabled when certificate checks are off. Explicit `ssl_expiry < N` rules apply literally (N days).
 
 **monitor_state** — current operational state per monitor
 ```
@@ -284,8 +287,8 @@ consecutive_successes
 active_incident_id        -- denormalised hint: the active *connectivity* incident
                           --   only. SSL incidents are not reflected here; the
                           --   incidents table is the source of truth.
-ssl_not_after             -- cached cert expiry timestamp
-ssl_issuer                -- cached cert issuer
+ssl_not_after             -- legacy (≤ 1.3); no longer written — see certificate_state
+ssl_issuer                -- legacy (≤ 1.3); no longer written
 ```
 
 **monitor_executions** — execution history for investigation and debugging
@@ -610,24 +613,48 @@ when beats stop. The endpoint is fail-closed and write-minimised:
 
 Miss detection lives in the scheduler (see Scheduler › Responsibilities).
 
-### SSL/TLS expiry (external, opt-in via `ssl_check`)
-TLS introspection is unavailable in the Workers sandbox, so cert expiry is fetched
-from an external API (ssl-checker.io, fallback crt.sh) and cached 6h in the Cache
-API. Treated as a best-effort signal (`ssl_days_left`); the authoritative
-connectivity signal remains the HTTP/TCP check itself.
+### SSL/TLS certificate monitoring (native probe, `ssl_check = 1`)
 
-**Native probe (shadow mode).** `crates/certificate-probe` is rustls (ring provider) built to
-`wasm32-wasip1` and committed as `src/wasm/certificate-probe.wasm` (CI rebuilds it in a
-digest-pinned image and fails on drift: `scripts/build-wasm.sh --check`). `src/cert-probe.ts` opens a
-raw socket (`cloudflare:sockets`, `secureTransport: 'off'`) to the monitor's real endpoint (https
-port, or the tcp target's port), lets rustls run the client handshake, and captures the leaf
-certificate in a capture-only verifier that then aborts — no client Finished, no alert, no
-application data; TLS 1.2 and 1.3, RSA and ECDSA. The certificate is observed, not trusted: no
-chain or signature checks, so expired/self-signed/mismatched certificates are reported as-is.
-Metadata comes from `node:crypto` `X509Certificate`. A separate `*/5 * * * *` cron (own invocation,
-own CPU budget) probes one SSL monitor per tick round-robin and only logs `cert_probe.shadow`
-(with the legacy stored expiry for comparison); it writes nothing and opens no incidents. It will
-replace the external-API path once production CPU and correctness are confirmed.
+**Probe.** `crates/certificate-probe` is rustls (ring provider) built to `wasm32-wasip1` and committed
+as `src/wasm/certificate-probe.wasm` (CI rebuilds it in a digest-pinned image and fails on drift:
+`scripts/build-wasm.sh --check`). `src/cert-probe.ts` opens a raw socket (`cloudflare:sockets`,
+`secureTransport: 'off'`) to the monitor's real endpoint (https port, or the tcp target's port),
+lets rustls run the client handshake and captures the leaf certificate in a capture-only verifier
+that then aborts — no client Finished, no alert, no application data; TLS 1.2 and 1.3, RSA and
+ECDSA, SNI (`ssl_sni` overrides it). Connect and handshake each have a 5 s budget. The certificate
+is *observed*, not trusted: no chain or signature checks, so expired/self-signed/mismatched
+certificates are reported as they are (`hostname_matches` is shown separately). Metadata comes
+from `node:crypto` `X509Certificate`. Cloudflare-proxied hosts cannot be probed (Worker sockets
+refuse Cloudflare IPs) — mark them `ssl: edge`; a failing probe that hits this error says so.
+
+**Scheduling (`src/cert-monitor.ts`, `*/5 * * * *`).** A separate cron invocation (own CPU budget).
+Each run syncs `certificate_state` with the SSL monitors (a changed host/port/SNI resets the row),
+claims up to 4 due rows (guarded `UPDATE … WHERE claimable`, so overlapping runs never probe or
+write the same monitor) and probes them concurrently — the first probe in an isolate pays the cold
+Wasm compile, extra probes cost well under 1 ms CPU. Next check (`src/cert-policy.ts`): 12 h normally,
+6 h within 14 days of expiry, 1 h for certificates living ≤ 14 days or in WARNING, 15 min when
+CRITICAL/EXPIRED — never past the next status boundary, with ≤ 10 % jitter (earlier only). Failures
+back off 5 m → 4 h (capped at 1 h in WARNING, 15 m in CRITICAL/EXPIRED). Monitors under maintenance
+are skipped.
+
+**State and alerts.** Status (`VALID | WARNING | CRITICAL | EXPIRED | NOT_YET_VALID | UNKNOWN`) uses
+exact timestamps. Thresholds: explicit `ssl_expiry < N` rules literally; otherwise adaptive —
+warning `min(7d, max(24h, 15 % of lifetime))`, critical `min(1d, max(6h, 3 % of lifetime))`. A newer
+certificate replaces the confirmed one only after 2 consecutive sightings (backends serving different
+certificates keep the worse one); an earlier-expiring one is confirmed at once. Expiry incidents
+(`ssl_expiry`) open, promote and resolve only on a successful observation; every incident write is
+conditional on still holding the claim, in one atomic batch, and notifications go out only when that
+write changed a row. **A failed probe never changes the certificate, never opens or resolves an
+expiry incident and never marks the monitor down.** No success for 24 h (3 h for short-lived or
+WARNING, 1 h for CRITICAL/EXPIRED; counted from monitoring start if never observed) opens a separate
+`ssl_probe` "certificate check stale" incident, cleared by the next success. Events:
+`ssl_expiring`, `ssl_critical`, `ssl_expired`, `ssl_renewed`, `ssl_probe_stale`, `ssl_probe_recovered`.
+
+**Free plan CPU.** A cold probe measured 14–28 ms CPU in production (Free plan limit: 10 ms per
+invocation). This is accepted and monitored: watch the Worker's CPU time and exceeded-CPU errors for
+the `*/5` trigger in Workers analytics. An invocation killed for CPU leaves probes unfinished, which
+surfaces as stale-check incidents rather than silence. Rollback switch: `CERT_PROBE_MODE=off`
+(wrangler var) freezes certificate state and incidents without a code change.
 
 ## Alerting Flow
 
