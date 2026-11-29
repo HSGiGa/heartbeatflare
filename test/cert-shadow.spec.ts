@@ -53,6 +53,7 @@ beforeAll(async () => {
 	await env.DB.batch([
 		insert.bind('a-https', 'HTTPS', 'http', 'external', `https://127.0.0.1:${ports.both}/`, 1),
 		insert.bind('b-tcp-tls', 'MQTTS', 'tcp', 'external', `127.0.0.1:${ports.tls12}`, 1),
+		insert.bind('b2-tcp-plain', 'SMTP', 'tcp', 'external', `127.0.0.1:${ports.plain}`, 1),
 		// Not candidates: SSL off, plain http, internal mode.
 		insert.bind('c-ssl-off', 'Off', 'http', 'external', `https://127.0.0.1:${ports.both}/`, 0),
 		insert.bind('d-plain', 'Plain', 'http', 'external', 'http://127.0.0.1/', 1),
@@ -66,12 +67,16 @@ afterEach(() => vi.restoreAllMocks());
 describe('certificate shadow cron', () => {
 	it('probes candidates round-robin by tick and logs the live certificate next to the legacy value', async () => {
 		const spy = vi.spyOn(console, 'log');
+		const warn = vi.spyOn(console, 'warn');
 		const before = await counts();
 		await handleCertShadow(env, 0); // tick 0 → a-https
 		await handleCertShadow(env, 5 * 60_000); // tick 1 → b-tcp-tls
-		await handleCertShadow(env, 10 * 60_000); // tick 2 → wraps to a-https
+		await handleCertShadow(env, 10 * 60_000); // tick 2 → b2-tcp-plain (plaintext service)
+		await handleCertShadow(env, 15 * 60_000); // tick 3 → wraps to a-https
 		const logs = shadowLogs(spy);
 		expect(logs.map((l) => l.monitorId)).toEqual(['a-https', 'b-tcp-tls', 'a-https']);
+		// The plaintext tcp service is probed, not skipped, and its failure is flagged.
+		expect(shadowLogs(warn)).toEqual([expect.objectContaining({ monitorId: 'b2-tcp-plain', ok: false, maybeNotDirectTls: true })]);
 		expect(logs[0]).toMatchObject({ ok: true, endpoint: `127.0.0.1:${ports.both}`, tlsVersion: '1.3', legacyNotAfter: '2026-12-05T00:00:00.000Z' });
 		expect(logs[0]!.notAfter).toBe('2126-01-01T00:00:00.000Z');
 		expect(typeof logs[0]!.legacyDiffDays).toBe('number');

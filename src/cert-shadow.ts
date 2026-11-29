@@ -39,19 +39,6 @@ export function certEndpoint(type: string, target: string | null): CertEndpoint 
 	return null;
 }
 
-// Ports whose standard protocol is plaintext or negotiates TLS in-band (STARTTLS and similar), so a
-// direct TLS handshake there says nothing about the service. Shadow-only heuristic until monitors get
-// an explicit TLS mode (phase 3).
-const NON_DIRECT_TLS_PORTS = new Set([21, 25, 53, 80, 110, 143, 587, 1883, 3306, 5432, 6379]);
-
-/** Endpoint worth a direct-TLS shadow probe: https URLs always; tcp unless the port is a known non-direct-TLS one. */
-export function shadowEndpoint(type: string, target: string | null): CertEndpoint | null {
-	const endpoint = certEndpoint(type, target);
-	if (!endpoint) return null;
-	if (type === 'tcp' && NON_DIRECT_TLS_PORTS.has(endpoint.port)) return null;
-	return endpoint;
-}
-
 function stripBrackets(host: string): string {
 	return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
 }
@@ -73,16 +60,20 @@ export async function handleCertShadow(env: Env, scheduledTime: number): Promise
 		   AND m.mode = 'external' AND m.type IN ('http', 'tcp')
 		 ORDER BY m.id`,
 	).all<ShadowRow>();
-	const candidates = results.filter((r) => shadowEndpoint(r.type, r.scrape_url) !== null);
+	const candidates = results.filter((r) => certEndpoint(r.type, r.scrape_url) !== null);
 	if (candidates.length === 0) return;
 
 	const row = candidates[Math.floor(scheduledTime / SHADOW_INTERVAL_MS) % candidates.length]!;
-	const endpoint = shadowEndpoint(row.type, row.scrape_url)!;
+	const endpoint = certEndpoint(row.type, row.scrape_url)!;
 	const result = await probeCertificate(endpoint);
 	const base = { monitorId: row.id, endpoint: `${endpoint.hostname}:${endpoint.port}`, durationMs: result.durationMs, coldStart: result.coldStart };
 
 	if (!result.ok) {
-		log('warn', 'cert_probe.shadow', { ...base, ok: false, kind: result.kind, error: result.error });
+		// Every tcp monitor with SSL enabled is probed — the port alone cannot tell direct TLS from a
+		// plaintext or STARTTLS service (an explicit per-monitor TLS mode comes in phase 3). A failed
+		// handshake there is flagged rather than silently skipped.
+		const maybeNotDirectTls = row.type === 'tcp' && (result.kind === 'handshake' || result.kind === 'closed');
+		log('warn', 'cert_probe.shadow', { ...base, ok: false, kind: result.kind, error: result.error, ...(maybeNotDirectTls ? { maybeNotDirectTls } : {}) });
 		return;
 	}
 	try {

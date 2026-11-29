@@ -3,7 +3,7 @@
 // handshake or sending application data, and must free its Wasm-side state.
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { certificateMetadata, liveProbes, probeCertificate, type CertProbeResult } from '../src/cert-probe';
-import { certEndpoint, shadowEndpoint } from '../src/cert-shadow';
+import { certEndpoint } from '../src/cert-shadow';
 
 const ports = inject('tlsPorts');
 const HOST = '127.0.0.1';
@@ -121,6 +121,20 @@ describe('certificate probe: failures', () => {
 		expect(r).toMatchObject({ ok: false, kind: 'timeout' });
 	});
 
+	it('a stalled socket write still honours the deadline', async () => {
+		// Fake socket: opens, but its writable never accepts the ClientHello and nothing is ever read.
+		const never = new Promise<never>(() => {});
+		const fake = {
+			opened: Promise.resolve({}),
+			closed: never,
+			writable: new WritableStream({ write: () => never }),
+			readable: new ReadableStream(),
+			close: async () => {},
+		} as unknown as Socket;
+		const r = await probeCertificate({ hostname: 'stall.test', port: 443 }, { timeoutMs: 200, connector: () => fake });
+		expect(r).toMatchObject({ ok: false, kind: 'timeout', error: 'handshake write timed out' });
+	});
+
 	it('invalid targets are rejected before connecting', async () => {
 		expect(await probeCertificate({ hostname: HOST, port: 0 })).toMatchObject({ ok: false, kind: 'invalid_target' });
 		expect(await probeCertificate({ hostname: HOST, port: ports.both, sni: 'bad name!' })).toMatchObject({ ok: false, kind: 'invalid_target' });
@@ -152,10 +166,4 @@ describe('certEndpoint', () => {
 		expect(certEndpoint('tcp', null)).toBeNull();
 	});
 
-	it('shadow probing skips plaintext / STARTTLS tcp ports but keeps direct-TLS ones', () => {
-		expect(shadowEndpoint('tcp', 'smtp.gmail.com:587')).toBeNull();
-		expect(shadowEndpoint('tcp', 'mqtt.example.com:1883')).toBeNull();
-		expect(shadowEndpoint('tcp', 'mqtt.example.com:8883')).toEqual({ hostname: 'mqtt.example.com', port: 8883 });
-		expect(shadowEndpoint('http', 'https://example.com:80/')).toEqual({ hostname: 'example.com', port: 80 });
-	});
 });
