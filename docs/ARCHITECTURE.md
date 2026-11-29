@@ -616,6 +616,19 @@ from an external API (ssl-checker.io, fallback crt.sh) and cached 6h in the Cach
 API. Treated as a best-effort signal (`ssl_days_left`); the authoritative
 connectivity signal remains the HTTP/TCP check itself.
 
+**Native probe (shadow mode).** `crates/certificate-probe` is rustls (ring provider) built to
+`wasm32-wasip1` and committed as `src/wasm/certificate-probe.wasm` (CI rebuilds it in a
+digest-pinned image and fails on drift: `scripts/build-wasm.sh --check`). `src/cert-probe.ts` opens a
+raw socket (`cloudflare:sockets`, `secureTransport: 'off'`) to the monitor's real endpoint (https
+port, or the tcp target's port), lets rustls run the client handshake, and captures the leaf
+certificate in a capture-only verifier that then aborts — no client Finished, no alert, no
+application data; TLS 1.2 and 1.3, RSA and ECDSA. The certificate is observed, not trusted: no
+chain or signature checks, so expired/self-signed/mismatched certificates are reported as-is.
+Metadata comes from `node:crypto` `X509Certificate`. A separate `*/5 * * * *` cron (own invocation,
+own CPU budget) probes one SSL monitor per tick round-robin and only logs `cert_probe.shadow`
+(with the legacy stored expiry for comparison); it writes nothing and opens no incidents. It will
+replace the external-API path once production CPU and correctness are confirmed.
+
 ## Alerting Flow
 
 ```

@@ -1,0 +1,21 @@
+[package]
+name = "certificate-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Observes the leaf TLS certificate a server presents, without completing the handshake. Built to WebAssembly for the HeartbeatFlare Worker."
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No default features: drops aws-lc-rs (needs a C/asm toolchain we do not want in the Wasm build) and logging.
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

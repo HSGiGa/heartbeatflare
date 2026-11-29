@@ -1,6 +1,9 @@
 # Dependencies
 node_modules/
 
+# Rust build output (the committed artifact is src/wasm/certificate-probe.wasm)
+crates/*/target/
+
 # Environment secrets — never commit actual credentials
 .env
 .env.local

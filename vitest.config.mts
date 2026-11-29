@@ -15,10 +15,18 @@ export default defineConfig({
 					// Custom HTTP probe headers (Issue #16). PROBE_HEADERS maps monitor id → headers with
 					// ${VAR} placeholders; TEST_MONITOR_SECRET backs the placeholder for the resolve test.
 					TEST_MONITOR_SECRET: 'sekret',
+					CERT_PROBE_LIVE: process.env.CERT_PROBE_LIVE ?? '',
 					PROBE_HEADERS: JSON.stringify({ 'http-hdr': { 'X-Monitor-Secret': '${TEST_MONITOR_SECRET}' } }),
 				},
 			},
 		}),
 	],
-	test: {},
+	test: {
+		// Local TLS/TCP servers (Node side) for the certificate-probe tests.
+		globalSetup: ['./test/tls-servers.global.ts'],
+		// workerd rejects an internal promise ("Stream was cancelled.") when a socket is closed while
+		// a read is pending — the cert-probe timeout path. User code cannot observe or handle it, so
+		// ignore exactly that error and nothing else.
+		onUnhandledError: (error) => (error?.message === 'Stream was cancelled.' ? false : undefined),
+	},
 });
