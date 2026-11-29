@@ -185,7 +185,7 @@ export async function handleCertificateTick(env: Env, scheduledTime: number): Pr
 		const sniName = m.ssl_sni || endpoint.hostname;
 		if (m.hostname !== endpoint.hostname || m.port !== endpoint.port || m.sni !== sniName) {
 			syncIndex.set(m.monitor_id, sync.length);
-			sync.push(resetRow(env, m.monitor_id, endpoint, sniName, nowIso));
+			sync.push(resetRow(env, m.monitor_id, endpoint, sniName, nowIso, { hostname: m.hostname, port: m.port, sni: m.sni }));
 			Object.assign(m, blankState(endpoint, sniName, nowIso));
 		}
 		candidates.push({ ...m, endpoint, sniName });
@@ -295,8 +295,19 @@ function blankState(endpoint: CertEndpoint, sni: string, nowIso: string): Partia
 	};
 }
 
-/** Creates the row, or resets it when the monitor's endpoint (host, port, SNI) changed. */
-function resetRow(env: Env, monitorId: string, endpoint: CertEndpoint, sni: string, nowIso: string): D1PreparedStatement {
+/**
+ * Creates the row, or resets it when the monitor's endpoint (host, port, SNI) changed. The reset only
+ * applies if the stored endpoint is still the one this invocation read and nobody holds a claim —
+ * so a concurrent invocation that already reset (and maybe probed) the row is never undone.
+ */
+function resetRow(
+	env: Env,
+	monitorId: string,
+	endpoint: CertEndpoint,
+	sni: string,
+	nowIso: string,
+	seen: { hostname: string | null; port: number | null; sni: string | null },
+): D1PreparedStatement {
 	return env.DB.prepare(
 		`INSERT INTO certificate_state (monitor_id, hostname, port, sni, monitoring_since)
 		 VALUES (?, ?, ?, ?, ?)
@@ -308,8 +319,9 @@ function resetRow(env: Env, monitorId: string, endpoint: CertEndpoint, sni: stri
 		   certificate_status = 'UNKNOWN', probe_status = 'UNKNOWN', probe_error_kind = NULL, last_error = NULL,
 		   consecutive_errors = 0, last_success_at = NULL, last_attempt_at = NULL, next_check_at = NULL,
 		   monitoring_since = excluded.monitoring_since, claim_id = NULL, claimed_until = NULL
-		 WHERE certificate_state.claimed_until IS NULL OR certificate_state.claimed_until <= excluded.monitoring_since`,
-	).bind(monitorId, endpoint.hostname, endpoint.port, sni, nowIso);
+		 WHERE (certificate_state.claimed_until IS NULL OR certificate_state.claimed_until <= excluded.monitoring_since)
+		   AND certificate_state.hostname IS ? AND certificate_state.port IS ? AND certificate_state.sni IS ?`,
+	).bind(monitorId, endpoint.hostname, endpoint.port, sni, nowIso, seen.hostname, seen.port, seen.sni);
 }
 
 /** Thresholds from the monitor's enabled ssl_expiry rules: explicit rules literal, defaults adaptive. */

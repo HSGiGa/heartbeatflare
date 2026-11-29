@@ -286,6 +286,29 @@ describe('certificate monitoring', () => {
 		expect(await state('busy')).toMatchObject({ port: ports.tls12, tls_version: '1.2', claim_id: null });
 	});
 
+	it('a late reset from an invocation with an old snapshot never erases a newer probe result', async () => {
+		await seed('late', { sni: 'expired.test' });
+		await handleCertificateTick(env, Date.now()); // row on the old endpoint (ports.both)
+		await env.DB.prepare(`UPDATE monitors SET scrape_url = ? WHERE id = 'late'`).bind(`https://127.0.0.1:${ports.tls12}/`).run();
+		const original = env.DB.batch.bind(env.DB);
+		let first = true;
+		vi.spyOn(env.DB, 'batch').mockImplementation(async (stmts) => {
+			if (first) {
+				first = false;
+				// Another invocation already reset the row to the new endpoint and recorded a result.
+				await env.DB.prepare(
+					`UPDATE certificate_state SET port = ?, not_after = '2030-01-01T00:00:00.000Z', last_success_at = ?, next_check_at = ?, claim_id = NULL, claimed_until = NULL WHERE monitor_id = 'late'`,
+				)
+					.bind(ports.tls12, new Date().toISOString(), new Date(Date.now() + HOUR).toISOString())
+					.run();
+			}
+			return original(stmts);
+		});
+		await handleCertificateTick(env, Date.now()); // this tick read the old endpoint and queued a reset
+		vi.mocked(env.DB.batch).mockRestore();
+		expect(await state('late')).toMatchObject({ port: ports.tls12, not_after: '2030-01-01T00:00:00.000Z' });
+	});
+
 	it('skips edge-managed monitors, SSL-off monitors, maintenance windows and CERT_PROBE_MODE=off', async () => {
 		await seed('edge', { edge: 1, sslCheck: 0 });
 		await seed('off', { sslCheck: 0 });
